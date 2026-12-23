@@ -1,0 +1,261 @@
+/// Physiology. A closed-loop lumped-parameter circulation with four elastance chambers and four
+/// diode valves, solved at 2 kHz, plus breathing, slow-wave peristalsis and a synthetic ECG that is
+/// phase-locked to the same activation that squeezes the ventricles.
+///
+/// Everything that beats, pulses, spurts or thumps in the game reads this model: heart mesh
+/// volumes, vessel radius, jet strength, red-cell speed, the S1/S2 heart sounds, the HUD monitor.
+///
+/// Units: mmHg, mL, seconds.
+namespace ob
+
+pub const PULSE_N: u64 = 128
+/// Pressure history sample spacing in seconds.
+pub const PULSE_DT: f32 = 0.0333333
+
+pub struct Physio {
+    t: f32
+    /// Phase of the current beat, 0..1, and its length in seconds.
+    phase: f32
+    rr: f32
+    hr: f32
+    hr_target: f32
+    beats: u32
+    // chamber volumes
+    lv: f32
+    rv: f32
+    la: f32
+    ra: f32
+    // vascular volumes: systemic arteries/veins, pulmonary arteries/veins
+    vsa: f32
+    vsv: f32
+    vpa: f32
+    vpv: f32
+    // pressures from the last step
+    plv: f32
+    prv: f32
+    pla: f32
+    pra: f32
+    psa: f32
+    ppa: f32
+    // valve flows, mL/s
+    q_mitral: f32
+    q_aortic: f32
+    q_tricuspid: f32
+    q_pulmonic: f32
+    /// Heart sound impulses since the last read.
+    s1: f32
+    s2: f32
+    /// The atrioventricular valves are open and will close at the next ventricular squeeze.
+    av_open: bool
+    ecg: f32
+    /// Running systolic/diastolic for the monitor.
+    sys: f32
+    dia: f32
+    acc_hi: f32
+    acc_lo: f32
+    /// Lung inflation 0..1, its rate, and the breath phase.
+    breath: f32
+    breath_v: f32
+    breath_phase: f32
+    /// Integrated travel of arterial and venous blood, metres, for red cells.
+    art_travel: f32
+    ven_travel: f32
+    /// Gut slow wave phase, in turns.
+    peri: f32
+    hist: Vec<f32>
+    hist_acc: f32
+    left: f32
+}
+
+pub fn Physio.new() -> Physio {
+    let p = Physio {
+        t: 0.0, phase: 0.0, rr: 0.83, hr: 72.0, hr_target: 72.0, beats: 0
+        lv: 120.0, rv: 120.0, la: 60.0, ra: 60.0
+        vsa: 710.0, vsv: 3210.0, vpa: 170.0, vpv: 330.0
+        plv: 8.0, prv: 4.0, pla: 8.0, pra: 4.0, psa: 90.0, ppa: 15.0
+        q_mitral: 0.0, q_aortic: 0.0, q_tricuspid: 0.0, q_pulmonic: 0.0
+        s1: 0.0, s2: 0.0, av_open: true, ecg: 0.0, sys: 120.0, dia: 80.0, acc_hi: 0.0, acc_lo: 300.0
+        breath: 0.3, breath_v: 0.0, breath_phase: 0.0
+        art_travel: 0.0, ven_travel: 0.0, peri: 0.0, hist: [], hist_acc: 0.0, left: 0.0
+    }
+    for _ in 0..PULSE_N { p.hist.push(0.0) }
+    p
+}
+
+/// Normalised ventricular activation over the beat (raised cosine up, faster cosine down).
+fn activation(phase: f32, start: f32, up: f32, down: f32) -> f32 {
+    let x = frac(phase - start + 1.0)
+    if x < up { 0.5 - 0.5 * (PI * x / up).cos() }
+    else if x < up + down { 0.5 + 0.5 * (PI * (x - up) / down).cos() }
+    else { 0.0 }
+}
+
+@inline
+fn bump(x: f32, c: f32, w: f32) -> f32 {
+    let d = (x - c) / w
+    (0.0 - 0.5 * d * d).exp()
+}
+
+/// P, Q, R, S and T waves placed against the same phase that drives the elastances.
+pub fn ecg_at(ph: f32) -> f32 {
+    0.14 * bump(ph, 0.80, 0.024) - 0.12 * bump(ph, 0.965, 0.008) + 1.05 * bump(ph, 0.985, 0.009)
+        - 0.24 * bump(ph, 1.005, 0.009) - 0.24 * bump(ph, 0.005, 0.009) + 0.30 * bump(ph, 0.29, 0.042)
+}
+
+@inline
+fn valve(p_up: f32, p_down: f32, r: f32) -> f32 { if p_up > p_down { (p_up - p_down) / r } else { 0.0 } }
+
+/// One explicit step of the circulation. `h` must stay near 0.5 ms.
+fn Physio.circulate(mut p: Physio, h: f32) {
+    p.phase += h / p.rr
+    if p.phase >= 1.0 {
+        p.phase -= 1.0
+        p.beats = (p.beats + 1) & 16777215
+        // Respiratory sinus arrhythmia: the heart quickens on the in-breath.
+        p.rr = 60.0 / (p.hr * (1.0 + 0.05 * (p.breath - 0.5)))
+        p.sys = p.acc_hi
+        p.dia = p.acc_lo
+        p.acc_hi = 0.0
+        p.acc_lo = 300.0
+    }
+    // Systole takes a larger share of the beat as the heart speeds up.
+    let fast = sat((p.hr - 70.0) / 110.0)
+    let up = mix(0.33, 0.37, fast)
+    let ev = activation(p.phase, 0.0, up, up * 0.52)
+    let ea = activation(p.phase, 0.82, 0.10, 0.10)
+    // Sympathetic drive: contractility rises with heart rate.
+    let drive = 1.0 + 0.7 * fast
+    p.plv = (0.06 + (3.1 * drive - 0.06) * ev) * (p.lv - 10.0) + 2.0 * (1.0 - ev)
+    p.prv = (0.045 + (0.70 * drive - 0.045) * ev) * (p.rv - 10.0) + 0.6 * (1.0 - ev)
+    p.pla = (0.15 + 0.14 * ea) * (p.la - 8.0)
+    p.pra = (0.10 + 0.11 * ea) * (p.ra - 8.0)
+    p.psa = (p.vsa - 590.0) / 1.25
+    let psv = (p.vsv - mix(2600.0, 2250.0, fast)) / 82.0
+    p.ppa = (p.vpa - 90.0) / 4.6
+    let ppv = (p.vpv - 230.0) / 11.0
+    let qm = valve(p.pla, p.plv, 0.012)
+    let qa = valve(p.plv, p.psa, 0.022)
+    let qt = valve(p.pra, p.prv, 0.010)
+    let qp = valve(p.prv, p.ppa, 0.012)
+    let q_sys = (p.psa - psv) / mix(1.10, 0.78, fast)
+    let q_ven = (psv - p.pra) / 0.045
+    let q_pul = (p.ppa - ppv) / 0.10
+    let q_pvn = (ppv - p.pla) / 0.018
+    // S1 is the AV valves slamming as the ventricle squeezes, S2 the aortic valve closing after it.
+    if qm > 0.0 && ev <= 0.0 { p.av_open = true }
+    if p.av_open && qm == 0.0 && p.plv > p.pla && ev > 0.01 {
+        p.av_open = false
+        p.s1 = 0.75 + 0.5 * fast
+    }
+    if p.q_aortic > 0.0 && qa == 0.0 { p.s2 = 0.55 + 0.4 * fast }
+    p.q_mitral = qm
+    p.q_aortic = qa
+    p.q_tricuspid = qt
+    p.q_pulmonic = qp
+    p.lv += (qm - qa) * h
+    p.vsa += (qa - q_sys) * h
+    p.vsv += (q_sys - q_ven) * h
+    p.ra += (q_ven - qt) * h
+    p.rv += (qt - qp) * h
+    p.vpa += (qp - q_pul) * h
+    p.vpv += (q_pul - q_pvn) * h
+    p.la += (q_pvn - qm) * h
+    p.acc_hi = p.acc_hi.max(p.psa)
+    p.acc_lo = p.acc_lo.min(p.psa)
+    // Travel in game metres: aortic flow gives the surge, veins drift and are milked by breathing.
+    p.art_travel += (1.2 + qa * 0.020) * h
+    p.ven_travel += (1.7 + q_ven * 0.004 + p.breath_v * 0.5) * h
+}
+
+/// Total blood volume; the closed loop must conserve it.
+pub fn Physio.volume(p: Physio) -> f32 { p.lv + p.rv + p.la + p.ra + p.vsa + p.vsv + p.vpa + p.vpv }
+
+/// Arterial pressure scaled so diastole is about 0 and systole about 1.
+pub fn Physio.pulse_now(p: Physio) -> f32 {
+    (p.psa - p.dia) / (p.sys - p.dia).max(12.0)
+}
+
+/// The pulse wave as it was `delay` seconds ago: how the beat reaches tissue far from the heart.
+pub fn Physio.pulse_at(p: Physio, delay: f32) -> f32 {
+    let x = clampf((delay + p.hist_acc) / PULSE_DT, 0.0, 126.0)
+    let i = x.floor()
+    let k = i.to_u64()
+    mix(p.hist[k], p.hist[k + 1], x - i)
+}
+
+/// Advance everything. `stress` in 0..1 raises heart and breathing rate.
+pub fn Physio.step(mut p: Physio, dt: f32, stress: f32) {
+    p.t += dt
+    p.hr_target = mix(66.0, 172.0, sat(stress))
+    let rate: f32 = if p.hr_target > p.hr { 0.7 } else { 0.22 }
+    p.hr += (p.hr_target - p.hr) * approach(rate, dt)
+    p.left += dt
+    while p.left >= 0.0005 {
+        p.circulate(0.0005)
+        p.left -= 0.0005
+    }
+    p.ecg = ecg_at(p.phase)
+    // Tidal breathing: quick inspiration, passive exhale, short pause.
+    p.breath_phase = frac(p.breath_phase + dt * mix(0.20, 0.55, sat(stress)))
+    let b = p.breath_phase
+    let vol = if b < 0.38 { 0.5 - 0.5 * (PI * b / 0.38).cos() }
+        else if b < 0.86 { 0.5 + 0.5 * (PI * (b - 0.38) / 0.48).cos() }
+        else { 0.0 }
+    p.breath_v = (vol - p.breath) / dt.max(0.0001)
+    p.breath = vol
+    p.peri += dt * 0.32
+    p.hist_acc += dt
+    while p.hist_acc >= PULSE_DT {
+        p.hist_acc -= PULSE_DT
+        for i in 1..PULSE_N { p.hist[PULSE_N - i] = p.hist[PULSE_N - i - 1] }
+        p.hist[0] = p.pulse_now()
+    }
+}
+
+test "a resting heart settles at textbook pressures and conserves blood" {
+    let p = Physio.new()
+    let v0 = p.volume()
+    for _ in 0..3600 { p.step(0.0083333, 0.0) }
+    assert p.sys > 100.0
+    assert p.sys < 140.0
+    assert p.dia > 60.0
+    assert p.dia < 95.0
+    assert (p.volume() - v0).abs() < 6.0
+}
+
+test "ejection fraction and cardiac output are physiological" {
+    let p = Physio.new()
+    for _ in 0..3600 { p.step(0.0083333, 0.0) }
+    let lo: f32 = 1000.0
+    let hi: f32 = 0.0
+    for _ in 0..240 {
+        p.step(0.0083333, 0.0)
+        lo = lo.min(p.lv)
+        hi = hi.max(p.lv)
+    }
+    let ef = (hi - lo) / hi
+    assert ef > 0.45
+    assert ef < 0.75
+    let litres = (hi - lo) * p.hr * 0.001
+    assert litres > 3.5
+    assert litres < 8.0
+}
+
+test "terror raises the heart rate and each beat makes two sounds" {
+    let p = Physio.new()
+    for _ in 0..1200 { p.step(0.0083333, 1.0) }
+    assert p.hr > 150.0
+    let first: u32 = 0
+    let second: u32 = 0
+    let b0 = p.beats
+    for _ in 0..1200 {
+        p.step(0.0083333, 1.0)
+        if p.s1 > 0.0 { first += 1; p.s1 = 0.0 }
+        if p.s2 > 0.0 { second += 1; p.s2 = 0.0 }
+    }
+    let n = p.beats - b0
+    assert first + 1 >= n
+    assert first <= n + 1
+    assert second + 1 >= n
+    assert second <= n + 1
+}

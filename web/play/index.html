@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Play Only Blood</title>
+<meta name="description" content="Climb out of a living body, from the heel to the crown. Fall, and you go all the way back down.">
+<meta name="theme-color" content="#0a0202">
+<link rel="icon" href="../icon.svg" type="image/svg+xml">
+<link rel="preload" href="../fonts/sixcaps.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../css/game.css">
+<style>html, body { height: 100%; overflow: hidden; overscroll-behavior: none; } html:not([data-screen="menu"]) #title { opacity: 0; }</style>
+</head>
+<body>
+<h1 style="position:absolute;clip-path:inset(50%)">Only Blood</h1>
+<canvas id="stage"></canvas><canvas id="title" aria-hidden="true"></canvas><div class="load"></div>
+<script type="module">
+import { boot } from '../js/boot.js';
+import { Title } from '../js/title.js';
+const { game, ui, load } = await boot({ home: '../', onSeed: (s) => game.attract(s), onLeave: () => { game.attract(ui.seed); ui.menu(); title.fill = 0; title.layout(); } });
+const title = new Title(document.getElementById('title'), { box: () => { const w = innerWidth, h = innerHeight, m = Math.max(24, w * .05); return w > h ? new DOMRect(w * .36, m, w * .64 - m, h * .62) : new DOMRect(m, m, w - m * 2, h * .34); }, stretch: 2.2 });
+game.attract(ui.seed); game.tune(); await title.layout(); ui.menu(); load.done();
+let last = performance.now(); const tick = (t) => { requestAnimationFrame(tick); if (ui.screen === 'menu' && !document.hidden) title.frame((t - last) / 1000); last = t; }; requestAnimationFrame(tick);
+let rs; addEventListener('resize', () => { clearTimeout(rs); rs = setTimeout(() => title.layout(), 200); });
+game.run(); window.game = game; window.ui = ui;
+</script>
+</body>
+</html>

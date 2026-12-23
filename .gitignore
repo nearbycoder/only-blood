@@ -1,0 +1,5 @@
+.blood/
+core/.blood/
+web/dev.html
+.DS_Store
+node_modules/

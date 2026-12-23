@@ -1,0 +1,353 @@
+/// The WebAssembly surface. Handles are opaque boxed worlds; every buffer belongs to the host.
+/// `web/js/core.js` is the other half of this contract.
+namespace ob
+
+pub fn version() -> u32 { 1 }
+
+/// Floats written by `ob_state`.
+pub const STATE: u64 = 64
+/// Floats per instance written by `ob_parts`.
+pub const INST: u64 = 16
+
+@export("ob_new")
+pub fn ob_new(seed: u32, body: u32) -> u64 { std.hot.box_new<World>(World.new(seed, body)) }
+
+@export("ob_drop")
+pub fn ob_drop(h: u64) -> bool { std.hot.try_box_drop<World>(h) }
+
+/// Practice switches: bit 0 = gentle (no tide, falls return to the last hold).
+@export("ob_mode")
+pub fn ob_mode(h: u64, gentle: bool, bias: f32) {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return }
+    defer { std.hot.box_put<World>(h, move w) }
+    w.gentle = gentle
+    w.stress_bias = bias
+}
+
+/// Advance by one display frame. The frame is split into equal substeps of at most 1/120 s, so the
+/// picture always shows the exact present: no interpolation and no added latency.
+/// `buttons`: 1 jump, 2 sprint, 4 let the bot drive. Returns the event bits raised.
+@export("ob_tick")
+pub fn ob_tick(h: u64, dt: f32, x: f32, z: f32, buttons: u32) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return 0 }
+    defer { std.hot.box_put<World>(h, move w) }
+    let span = clampf(dt, 0.0005, 0.1)
+    let n = (span * 120.0 - 0.02).ceil().max(1.0)
+    let each = span / n
+    w.pl.events = 0
+    w.splash.clear()
+    for _ in 0..n.to_u64() {
+        let q = if buttons & 4 != 0 { w.drive(each) } else {
+            Input { x: x, z: z, jump: buttons & 1 != 0, sprint: buttons & 2 != 0 }
+        }
+        w.tick(q, each)
+    }
+    if (w.pl.p.y - w.tide).abs() < 70.0 {
+        w.stir()
+        w.sea.step(span)
+    }
+    w.animate()
+    w.pl.events
+}
+
+/// Small life on the surface of the blood: drips from above and the wake of a heartbeat.
+fn World.stir(mut w: World) {
+    let k = hash(w.sea.tick ^ 7919)
+    if k % 5 == 0 {
+        let a = unit(hash(k)) * TAU
+        let r = unit(hash(k ^ 55)).sqrt() * 15.0
+        w.sea.strike(r * a.sin(), r * a.cos(), 0.7, -0.5)
+    }
+    if w.ph.s1 > 0.0 {
+        let c = w.body.axis(w.tide)
+        w.sea.strike(c.x, c.z, 5.0, 0.35 + 0.5 * w.stress)
+    }
+}
+
+@export("ob_state")
+pub fn ob_state(h: u64, mut o: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return 0 }
+    defer { std.hot.box_put<World>(h, move w) }
+    if o.len() < STATE { return 0 }
+    let p = w.pl.p
+    let d = (p.y - HEART_Y).abs() / WAVE
+    let c = w.body.axis(p.y)
+    let v: [f32; 60] = [
+        p.x, p.y, p.z, w.pl.yaw,
+        w.pl.v.x, w.pl.v.y, w.pl.v.z, w.pl.mode.to_f32(),
+        if w.pl.grounded { 1.0 } else { 0.0 }, w.pl.land, w.pl.stain, w.pl.mode_t,
+        w.tide, w.stress, w.run_t, w.pl.best,
+        w.pl.falls.to_f32(), w.pl.fell_from, zone_of(p.y).to_f32(), w.pl.step.to_f32(),
+        w.ph.t, w.ph.phase, w.ph.hr, w.ph.ecg,
+        w.ph.psa, w.ph.sys, w.ph.dia, w.ph.breath,
+        w.ph.lv, w.ph.rv, w.ph.la, w.ph.ra,
+        w.ph.pulse_at(d), w.ph.pulse_now(), w.ph.art_travel, w.ph.ven_travel,
+        w.ph.peri, w.ph.s1, w.ph.s2, w.ph.beats.to_f32(),
+        c.x, c.z, gore(p.y, w.body.body), w.body.path.len().to_f32(),
+        w.pl.span, w.pl.air, if w.on_beat() { 1.0 } else { 0.0 }, w.pl.safe,
+        w.ph.q_aortic, w.ph.breath_v, w.pl.carry.x, w.pl.carry.y,
+        w.pl.carry.z, w.body.body.to_f32(), w.pl.flip, w.pl.squash,
+        w.pl.normal.x, w.pl.normal.y, w.pl.normal.z, w.ph.hist_acc,
+    ]
+    for i in 0..60 { o[i] = v[i] }
+    w.ph.s1 = 0.0
+    w.ph.s2 = 0.0
+    60
+}
+
+@export("ob_rig")
+pub fn ob_rig(h: u64, mut o: [f32]) {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return }
+    defer { std.hot.box_put<World>(h, move w) }
+    for i in 0..RIG_FLOATS { if i < o.len() { o[i] = w.rig[i] } }
+}
+
+/// Poses of everything between `y - down` and `y + up`, grouped by kind. `counts` gets one count per
+/// kind; `o` gets `INST` floats each: position + kind, then the three scaled axes with phase, seed
+/// and a live flag.
+@export("ob_parts")
+pub fn ob_parts(h: u64, y: f32, down: f32, up: f32, mut counts: [u32], mut o: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return 0 }
+    defer { std.hot.box_put<World>(h, move w) }
+    let kinds = KINDS.to_u64()
+    if counts.len() < kinds { return 0 }
+    let mid = y + (up - down) * 0.5
+    let (lo, hi) = w.body.near(mid, (up + down) * 0.5 + 24.0)
+    let eye = match w.watch {
+        .Some(q) => q
+        .None => v3(w.pl.p.x, w.pl.p.y + 1.5, w.pl.p.z)
+    }
+    for k in 0..kinds { counts[k] = 0 }
+    for i in lo..hi {
+        let p = w.body.parts[i]
+        let e = extent(p.kind).y * p.size.y + extent(p.kind).x * p.size.x
+        if p.pos.y + e < y - down || p.pos.y - e > y + up { continue }
+        counts[p.kind.to_u64()] += 1
+        // The simulation already posed what is close; pose the rest without advancing springs.
+        if (p.pos.y - w.pl.p.y).abs() > 26.0 { w.body.parts[i].pose(w.ph, 0.0, false, eye) }
+    }
+    let at: [u64; 32] = [0; 32]
+    let sum: u64 = 0
+    for k in 0..kinds {
+        at[k] = sum
+        sum += counts[k].to_u64()
+    }
+    if sum * INST > o.len() { return 0 }
+    for i in lo..hi {
+        let p = w.body.parts[i]
+        let e = extent(p.kind).y * p.size.y + extent(p.kind).x * p.size.x
+        if p.pos.y + e < y - down || p.pos.y - e > y + up { continue }
+        let k = p.kind.to_u64()
+        let b = at[k] * INST
+        at[k] += 1
+        o[b] = p.at.x
+        o[b + 1] = p.at.y
+        o[b + 2] = p.at.z
+        o[b + 3] = p.seed
+        let x = p.now.x.mul(p.scale.x)
+        let u = p.now.y.mul(p.scale.y)
+        let z = p.now.z.mul(p.scale.z)
+        o[b + 4] = x.x
+        o[b + 5] = x.y
+        o[b + 6] = x.z
+        o[b + 7] = p.phase
+        o[b + 8] = u.x
+        o[b + 9] = u.y
+        o[b + 10] = u.z
+        o[b + 11] = if p.step >= 0 { 1.0 } else { 0.0 }
+        o[b + 12] = z.x
+        o[b + 13] = z.y
+        o[b + 14] = z.z
+        o[b + 15] = p.timer
+    }
+    sum.to_u32()
+}
+
+/// Point the eyes at `(x, y, z)` instead of the climber.
+@export("ob_watch")
+pub fn ob_watch(h: u64, on: bool, x: f32, y: f32, z: f32) {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return }
+    defer { std.hot.box_put<World>(h, move w) }
+    w.watch = if on { .Some(v3(x, y, z)) } else { .None }
+}
+
+/// Room around a point: distance to the nearest tissue, parts and cavity wall alike.
+@export("ob_room")
+pub fn ob_room(h: u64, x: f32, y: f32, z: f32) -> f32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return 0.0 }
+    defer { std.hot.box_put<World>(h, move w) }
+    let q = v3(x, y, z)
+    let c = w.body.axis(y)
+    let m = w.body.wall((x - c.x).atan2(z - c.z), y) - v3(x - c.x, 0.0, z - c.z).len()
+    let (lo, hi) = w.body.near(y, 30.0)
+    for i in lo..hi {
+        let p = w.body.parts[i]
+        let mid = p.at.mad(p.now.y, centre(p.kind) * p.scale.y)
+        let b = mid.sub(q).len() - p.reach()
+        if b > m { continue }
+        m = m.min(if b > 0.6 { b } else { p.quick(q) })
+    }
+    m
+}
+
+/// Camera probe: distance to the first live part along a ray, also clamped to the cavity wall.
+@export("ob_ray")
+pub fn ob_ray(h: u64, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, far: f32, skin: f32) -> f32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return far }
+    defer { std.hot.box_put<World>(h, move w) }
+    let o = v3(ox, oy, oz)
+    let d = v3(dx, dy, dz)
+    let t = w.ray(o, d, far, skin)
+    // March the wall in coarse steps; it is a height field in angle and height.
+    let s: f32 = 0.5
+    while s < t {
+        let q = o.mad(d, s)
+        let c = w.body.axis(q.y)
+        let ex = q.x - c.x
+        let ez = q.z - c.z
+        if (ex * ex + ez * ez).sqrt() > w.body.wall(ex.atan2(ez), q.y) - skin - 0.25 { return (s - 0.5).max(0.3) }
+        s += 0.5
+    }
+    t
+}
+
+@export("ob_sea")
+pub fn ob_sea(h: u64, mut o: [f32]) {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return }
+    defer { std.hot.box_put<World>(h, move w) }
+    let n = SEA_N * SEA_N
+    if o.len() < n { return }
+    for i in 0..n { o[i] = w.sea.h[i] }
+}
+
+@export("ob_sea_hit")
+pub fn ob_sea_hit(h: u64, x: f32, z: f32, r: f32, v: f32) {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return }
+    defer { std.hot.box_put<World>(h, move w) }
+    w.sea.strike(x, z, r, v)
+}
+
+@export("ob_pulse")
+pub fn ob_pulse(h: u64, mut o: [f32]) {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return }
+    defer { std.hot.box_put<World>(h, move w) }
+    for i in 0..PULSE_N { if i < o.len() { o[i] = w.ph.hist[i] } }
+}
+
+/// Mesh one tissue into the world's scratch mesh; returns its vertex count.
+@export("ob_mesh")
+pub fn ob_mesh(h: u64, kind: u32, lod: u32) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return 0 }
+    defer { std.hot.box_put<World>(h, move w) }
+    w.mesh = build(kind, lod)
+    (w.mesh.verts.len() / VERT).to_u32()
+}
+
+/// Phase of the cavity's sway, so shaders can find the axis at any height.
+@export("ob_axis_phase")
+pub fn ob_axis_phase(h: u64) -> f32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return 0.0 }
+    defer { std.hot.box_put<World>(h, move w) }
+    unit(hash(w.body.seed ^ 991)) * TAU
+}
+
+/// Mesh a band of cavity wall: `rows` rings of `sides` quads starting at height `y`.
+@export("ob_wall")
+pub fn ob_wall(h: u64, y: f32, step: f32, rows: u32, sides: u32) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return 0 }
+    defer { std.hot.box_put<World>(h, move w) }
+    w.mesh = w.body.wall_mesh(y, step, rows.to_u64(), sides.to_u64())
+    (w.mesh.verts.len() / VERT).to_u32()
+}
+
+/// Mesh one whole vessel as a tube.
+@export("ob_vessel")
+pub fn ob_vessel(h: u64, k: u32, step: f32, sides: u32) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return 0 }
+    defer { std.hot.box_put<World>(h, move w) }
+    w.mesh = w.body.vessel_mesh(k, step, sides.to_u64())
+    (w.mesh.verts.len() / VERT).to_u32()
+}
+
+@export("ob_mesh_indices")
+pub fn ob_mesh_indices(h: u64) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return 0 }
+    defer { std.hot.box_put<World>(h, move w) }
+    w.mesh.index.len().to_u32()
+}
+
+@export("ob_mesh_read")
+pub fn ob_mesh_read(h: u64, mut v: [f32], mut ix: [u32]) {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return }
+    defer { std.hot.box_put<World>(h, move w) }
+    for i in 0..w.mesh.verts.len() { if i < v.len() { v[i] = w.mesh.verts[i] } }
+    for i in 0..w.mesh.index.len() { if i < ix.len() { ix[i] = w.mesh.index[i] } }
+}
+
+/// Splashes requested this tick: `x, y, z, strength` each.
+@export("ob_splashes")
+pub fn ob_splashes(h: u64, mut o: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return 0 }
+    defer { std.hot.box_put<World>(h, move w) }
+    let n = w.splash.len()
+    for i in 0..n { if i < o.len() { o[i] = w.splash[i] } }
+    (n / 4).to_u32()
+}
+
+/// Everything the fluid worker needs near height `y`: open wounds as `pos, dir, flow, heat`, and
+/// live jets as the same with `flow` above 10. Returns how many were written.
+@export("ob_bleeders")
+pub fn ob_bleeders(h: u64, y: f32, reach: f32, mut o: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return 0 }
+    defer { std.hot.box_put<World>(h, move w) }
+    let n: u64 = 0
+    let px = w.pl.p
+    for q in w.body.wounds {
+        if q.pos.y < y - reach * 0.5 || q.pos.y > y + reach { continue }
+        if (n + 1) * 8 > o.len() { break }
+        let pulse = w.ph.pulse_at((q.pos.y - HEART_Y).abs() / WAVE)
+        let b = n * 8
+        o[b] = q.pos.x
+        o[b + 1] = q.pos.y
+        o[b + 2] = q.pos.z
+        o[b + 3] = q.dir.x
+        o[b + 4] = q.dir.y
+        o[b + 5] = q.dir.z
+        o[b + 6] = q.flow
+        o[b + 7] = pulse
+        n += 1
+    }
+    let (lo, hi) = w.body.near(px.y, 16.0)
+    for i in lo..hi {
+        let p = w.body.parts[i]
+        if p.kind != K_JET || (n + 1) * 8 > o.len() { continue }
+        let b = n * 8
+        o[b] = p.at.x
+        o[b + 1] = p.at.y
+        o[b + 2] = p.at.z
+        o[b + 3] = p.now.y.x
+        o[b + 4] = p.now.y.y
+        o[b + 5] = p.now.y.z
+        o[b + 6] = 12.0
+        o[b + 7] = w.ph.pulse_at((p.pos.y - HEART_Y).abs() / WAVE)
+        n += 1
+    }
+    n.to_u32()
+}
+
+/// The climb as `x, y, z, kind` per hold. Returns the number of holds.
+@export("ob_path")
+pub fn ob_path(h: u64, mut o: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(h) else { return 0 }
+    defer { std.hot.box_put<World>(h, move w) }
+    let n = w.body.path.len()
+    for i in 0..n {
+        if i * 4 + 3 >= o.len() { break }
+        let p = w.body.parts[w.body.path[i].to_u64()]
+        o[i * 4] = p.pos.x
+        o[i * 4 + 1] = p.pos.y
+        o[i * 4 + 2] = p.pos.z
+        o[i * 4 + 3] = p.kind.to_f32()
+    }
+    n.to_u32()
+}

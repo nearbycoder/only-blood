@@ -1,0 +1,39 @@
+name: Test and deploy
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency: { group: "site-${{ github.ref }}", cancel-in-progress: true }
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env: { BLOOD_VERSION: 0.0.19, BLOOD_CC: /usr/bin/clang-18, BLOOD_WASM_LD: /usr/bin/wasm-ld-18 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Install Blood
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq clang-18 lld-18
+          curl -fsSLO "https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION/tools/install/install.sh"
+          sh install.sh --version "$BLOOD_VERSION" && rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood test --release
+        working-directory: core
+      - run: tools/build.sh
+      - run: node tools/climb.mjs 40 0,1,3
+      - run: for f in web/js/*.js; do node --check "$f"; done
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main'
+        with: { path: web }
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions: { pages: write, id-token: write }
+    environment: { name: github-pages, url: "${{ steps.pages.outputs.page_url }}" }
+    steps:
+      - id: pages
+        uses: actions/deploy-pages@v4

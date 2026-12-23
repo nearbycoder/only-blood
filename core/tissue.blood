@@ -1,0 +1,85 @@
+/// Tileable tissue maps, synthesised at start-up. One RGBA texture feeds every material:
+/// R soft lobes, G cell bodies, B capillary network, A muscle fibre.
+namespace ob
+
+@inline
+fn wrap(i: i32, n: i32) -> i32 { ((i % n) + n) % n }
+
+fn tile_noise(x: f32, y: f32, period: i32, seed: u32) -> f32 {
+    let fx = x.floor()
+    let fy = y.floor()
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let u = quint(x - fx)
+    let v = quint(y - fy)
+    let x0 = wrap(ix, period)
+    let x1 = wrap(ix + 1, period)
+    let y0 = wrap(iy, period)
+    let y1 = wrap(iy + 1, period)
+    mix(mix(unit(hash3(x0, y0, 0, seed)), unit(hash3(x1, y0, 0, seed)), u), mix(unit(hash3(x0, y1, 0, seed)), unit(hash3(x1, y1, 0, seed)), u), v)
+}
+
+fn tile_fbm(x: f32, y: f32, period: i32, seed: u32) -> f32 {
+    let a: f32 = 0.5
+    let s: f32 = 0.0
+    let k: f32 = 1.0
+    let p = period
+    for i in 0..5 {
+        s += a * tile_noise(x * k, y * k, p, seed ^ (i * 131).to_u32())
+        a *= 0.5
+        k *= 2.0
+        p *= 2
+    }
+    s
+}
+
+/// Nearest and second-nearest feature distance on a wrapped lattice.
+fn tile_cells(x: f32, y: f32, period: i32, seed: u32) -> (f32, f32) {
+    let ix = x.floor().to_i32()
+    let iy = y.floor().to_i32()
+    let a: f32 = 9.0
+    let b: f32 = 9.0
+    let off: [i32; 3] = [-1, 0, 1]
+    for j in 0..3 {
+        for i in 0..3 {
+            let cx = ix + off[i]
+            let cy = iy + off[j]
+            let h = hash3(wrap(cx, period), wrap(cy, period), 7, seed)
+            let dx = cx.to_f32() + 0.1 + 0.8 * unit(h) - x
+            let dy = cy.to_f32() + 0.1 + 0.8 * unit(hash(h)) - y
+            let d = (dx * dx + dy * dy).sqrt()
+            if d < a { b = a; a = d } else if d < b { b = d }
+        }
+    }
+    (a, b)
+}
+
+@inline
+fn byte(x: f32) -> u8 { (sat(x) * 255.0 + 0.5).to_u8() }
+
+@export("ob_tissue")
+pub fn ob_tissue(size: u32, mut o: [u8]) {
+    let n = size.to_u64()
+    if o.len() < n * n * 4 { return }
+    for j in 0..n {
+        for i in 0..n {
+            let x = i.to_f32() / size.to_f32()
+            let y = j.to_f32() / size.to_f32()
+            let w1 = tile_fbm(x * 6.0, y * 6.0, 6, 11)
+            let w2 = tile_fbm(x * 6.0, y * 6.0, 6, 12)
+            let lobes = tile_fbm(x * 5.0 + w1 * 1.4, y * 5.0 + w2 * 1.4, 5, 13)
+            let (c1, c2) = tile_cells(x * 22.0 + w1 * 0.8, y * 22.0 + w2 * 0.8, 22, 21)
+            // Capillaries follow the seams of a warped cell pattern, at two scales.
+            let (v1, v2) = tile_cells(x * 5.0 + w1 * 1.6, y * 5.0 + w2 * 1.6, 5, 31)
+            let (s1, s2) = tile_cells(x * 13.0 + w2 * 1.4, y * 13.0 + w1 * 1.4, 13, 32)
+            let vein = 1.0 - smooth(0.0, 0.075, v2 - v1)
+            let fine = 1.0 - smooth(0.0, 0.10, s2 - s1)
+            let fibre = tile_noise(x * 96.0 + w1 * 5.0, y * 6.0, 96, 41) * 0.6 + tile_noise(x * 192.0 + w1 * 7.0, y * 12.0, 192, 42) * 0.4
+            let b = (i + j * n) * 4
+            o[b] = byte(lobes * 1.05)
+            o[b + 1] = byte(1.0 - c1 * 1.15 + 0.12 * (c2 - c1))
+            o[b + 2] = byte(vein.max(fine * 0.55) * (0.55 + 0.6 * w2))
+            o[b + 3] = byte(fibre)
+        }
+    }
+}

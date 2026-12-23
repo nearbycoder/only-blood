@@ -1,0 +1,148 @@
+/// Procedural character animation: no clips. Gait, reach, tuck and flail are all functions of the
+/// controller's state, with two-bone IK planting the feet on live tissue.
+namespace ob
+
+/// Joints: pelvis, chest, neck, head, then L/R shoulder, elbow, hand, hip, knee, foot.
+pub const JOINTS: u64 = 16
+pub const RIG_FLOATS: u64 = 48
+
+fn World.joint(mut w: World, i: u64, p: V3) {
+    w.rig[i * 3] = p.x
+    w.rig[i * 3 + 1] = p.y
+    w.rig[i * 3 + 2] = p.z
+}
+
+/// Middle joint of a two-bone chain, bent toward `pole`.
+fn bend(a: V3, c: V3, l1: f32, l2: f32, pole: V3) -> V3 {
+    let d = c.sub(a)
+    let len = clampf(d.len(), 0.05, l1 + l2 - 0.002)
+    let n = d.norm()
+    let x = (l1 * l1 - l2 * l2 + len * len) / (2.0 * len)
+    let h = (l1 * l1 - x * x).max(0.0).sqrt()
+    let side = pole.mad(n, 0.0 - pole.dot(n)).norm()
+    a.mad(n, x).mad(side, h)
+}
+fn limit(a: V3, c: V3, len: f32) -> V3 {
+    let d = c.sub(a)
+    let l = d.len()
+    if l > len { a.mad(d, len / l) } else { c }
+}
+
+pub fn World.animate(mut w: World) {
+    let t = w.ph.t
+    let pl_yaw = w.pl.yaw
+    let sp = w.pl.v.flat()
+    let run = sat(sp / 6.0)
+    let sprint = sat((sp - 6.2) / 2.6)
+    let grounded = w.pl.grounded
+    let falling = w.pl.mode == M_PLUNGE
+    let vault = w.pl.mode == M_VAULT
+    let escape = w.pl.mode == M_ESCAPE
+    let f = v3(pl_yaw.sin(), 0.0, pl_yaw.cos())
+    let r = v3(f.z, 0.0, 0.0 - f.x)
+    let up = v3(0.0, 1.0, 0.0)
+    let lean = clampf(w.pl.lean_f, -0.35, 0.5)
+    let roll = clampf(w.pl.lean_r, -0.35, 0.35)
+    let sq = clampf(w.pl.squash, -0.42, 0.22)
+    let ph = w.pl.stride
+    let bob = (ph * 2.0).cos().abs() * 0.0 + (ph * 2.0).sin() * 0.035 * run
+    let breathe = 0.012 * w.ph.breath * (1.0 - run)
+    let air_k: f32 = if grounded || vault { 0.0 } else { sat(w.pl.air * 6.0) }
+    let drop = sat((0.0 - w.pl.v.y) / 14.0) * air_k
+    // Pelvis drops under impact and lifts with the stride.
+    let hip_y = 0.90 + sq * 0.7 + bob - 0.05 * run - 0.05 * sprint
+    let spine = up.mad(f, lean).mad(r, roll).norm()
+    let base = w.pl.p
+    let pel = base.mad(up, hip_y).mad(f, 0.0 - lean * 0.12)
+    let twist = (ph).sin() * 0.16 * run
+    let chest = pel.mad(spine, 0.42 + breathe + sq * 0.10)
+    let neck = chest.mad(spine, 0.20)
+    let nod = if falling { -0.10 } else { 0.05 * lean }
+    let head = neck.mad(up.mad(f, 0.18 + nod).norm(), 0.17)
+    let j: [V3; 16] = [pel, chest, neck, head, pel, pel, pel, pel, pel, pel, pel, pel, pel, pel, pel, head.mad(f, 0.3)]
+    for s in 0..2 {
+        let side: f32 = if s == 0 { -1.0 } else { 1.0 }
+        let o = s * 1
+        let phase = ph + (if s == 0 { 0.0 } else { PI })
+        // Legs.
+        let hip = pel.mad(r, side * 0.105).mad(f, side * twist * 0.25)
+        let swing = phase.sin()
+        let lift = phase.cos().max(0.0)
+        let reach = (0.30 + 0.20 * sprint) * run
+        let foot = base.mad(r, side * mix(0.13, 0.075, run)).mad(f, swing * reach + 0.02).mad(up, 0.07 + lift * lift * (0.16 + 0.22 * sprint) * run)
+        if grounded && run < 0.9 {
+            let g = w.ray(v3(foot.x, base.y + 0.55, foot.z), v3(0.0, -1.0, 0.0), 1.0, 0.0)
+            if g < 0.98 { foot.y += (0.55 - g) * (1.0 - run) }
+        }
+        if air_k > 0.0 {
+            // Rising: one knee drives, one trails. Falling: the legs search for ground.
+            let tuck: f32 = if s == 0 { 0.52 } else { 0.24 }
+            let kick = (t * 9.0 + side * 1.5).sin() * 0.20 * drop
+            let a = pel.mad(r, side * 0.11).mad(f, (if s == 0 { 0.30 } else { -0.20 }) * (1.0 - drop) + kick).mad(up, 0.0 - 0.82 + tuck * (1.0 - drop * 0.75))
+            foot = foot.lerp(a, air_k)
+        }
+        if vault {
+            let k = sat(w.pl.mode_t / w.pl.span)
+            foot = pel.mad(r, side * 0.12).mad(f, -0.1 + 0.35 * k).mad(up, -0.78 + 0.35 * (k * PI).sin() * (if s == 0 { 1.0 } else { 0.5 }))
+        }
+        foot = limit(hip, foot, 0.875)
+        let knee = bend(hip, foot, 0.44, 0.44, f.mad(r, side * 0.15))
+        // Arms.
+        let sh = chest.mad(r, side * 0.185).mad(up, 0.07).mad(f, 0.0 - side * twist * 0.5)
+        let arm = 0.0 - swing
+        let hand = sh.mad(up, mix(-0.50, -0.24, run)).mad(f, arm * (0.20 + 0.18 * sprint) * run + 0.10 + 0.08 * run).mad(r, side * mix(0.07, 0.03, run))
+        if air_k > 0.0 {
+            let flap = (t * 11.0 + side * 0.8).sin()
+            let a = sh.mad(r, side * (0.30 + 0.10 * drop)).mad(up, mix(0.02, 0.36, drop) + flap * 0.12 * drop).mad(f, 0.12 + flap * 0.10 * drop)
+            hand = hand.lerp(a, air_k)
+        }
+        if vault {
+            let k = sat(w.pl.mode_t / w.pl.span)
+            hand = w.pl.to.mad(r, side * 0.24).mad(f, -0.22).mad(up, 0.02 + 0.2 * k)
+        }
+        if escape { hand = sh.mad(up, 0.46).mad(r, side * 0.22).mad(f, 0.08) }
+        hand = limit(sh, hand, 0.555)
+        let elbow = bend(sh, hand, 0.28, 0.28, f.mul(-1.0).mad(up, -0.35).mad(r, side * 0.5))
+        j[4 + o] = sh
+        j[6 + o] = elbow
+        j[8 + o] = hand
+        j[10 + o] = hip
+        j[12 + o] = knee
+        // The last foot shares the tail of the table with the gaze target.
+        if s == 0 { j[14] = foot } else { j[15] = foot }
+    }
+    // The second jump is a somersault about the pelvis; a plunge is a slow tumble.
+    let spin: f32 = 0.0
+    if w.pl.flip < 1.0 && !grounded { spin = TAU * smooth(0.0, 1.0, w.pl.flip) }
+    if falling { spin = 0.0 - 2.4 * w.pl.mode_t - 0.4 }
+    if spin != 0.0 {
+        let c = spin.cos()
+        let s = spin.sin()
+        let tuck: f32 = if falling { 1.0 } else { 1.0 - 0.30 * (w.pl.flip * PI).sin() }
+        for i in 0..16 {
+            let q = j[i].sub(pel)
+            let a = q.dot(f)
+            let b = q.dot(up)
+            let k = q.dot(r)
+            j[i] = pel.mad(f, (a * c + b * s) * tuck).mad(up, (b * c - a * s) * tuck).mad(r, k)
+        }
+    }
+    for i in 0..JOINTS { w.joint(i, j[i]) }
+}
+
+test "limbs keep their length through a run and a jump" {
+    let w = World.new(3, 0)
+    let ok: bool = true
+    for i in 0..600 {
+        let q = w.drive(0.0083333)
+        w.tick(q, 0.0083333)
+        w.animate()
+        let k = v3(w.rig[36], w.rig[37], w.rig[38])
+        let h = v3(w.rig[30], w.rig[31], w.rig[32])
+        let l = k.sub(h).len()
+        if !(l < 0.47) { ok = false }
+        for n in 0..RIG_FLOATS { if !w.rig[n].is_finite() { ok = false } }
+        let _ = i
+    }
+    assert ok
+}

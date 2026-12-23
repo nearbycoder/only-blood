@@ -1,0 +1,655 @@
+/// The climber: a momentum-first controller over live anatomy, with no checkpoints.
+///
+/// Fall too far, or let the blood reach you, and you go all the way back down to the heel.
+namespace ob
+
+pub const RUN: f32 = 6.4
+pub const SPRINT: f32 = 8.9
+pub const GRAVITY: f32 = 24.0
+pub const JUMP: f32 = 9.1
+pub const JUMP2: f32 = 8.6
+/// Drop below your last footing by this much and the body takes you.
+pub const MERCY: f32 = 10.5
+pub const FOOT_R: f32 = 0.36
+pub const CHEST_R: f32 = 0.32
+pub const CHEST_Y: f32 = 1.22
+
+pub const M_CLIMB: u32 = 0
+pub const M_VAULT: u32 = 1
+pub const M_PLUNGE: u32 = 2
+pub const M_DROWN: u32 = 3
+pub const M_ESCAPE: u32 = 4
+
+// One-frame event bits read by the host for sound and effects.
+pub const E_JUMP: u32 = 1
+pub const E_DOUBLE: u32 = 2
+pub const E_LAND: u32 = 4
+pub const E_STEP: u32 = 8
+pub const E_VAULT: u32 = 16
+pub const E_BOUNCE: u32 = 32
+pub const E_JET: u32 = 64
+pub const E_PLUNGE: u32 = 128
+pub const E_SPLASH: u32 = 256
+pub const E_RISE: u32 = 512
+pub const E_ESCAPE: u32 = 1024
+pub const E_PULSE: u32 = 2048
+pub const E_KICK: u32 = 4096
+pub const E_CRUMBLE: u32 = 8192
+
+pub struct Input { x: f32, z: f32, jump: bool, sprint: bool }
+
+pub struct Player {
+    p: V3
+    v: V3
+    yaw: f32
+    mode: u32
+    grounded: bool
+    /// Part index under the feet, or -1.
+    on: i64
+    normal: V3
+    /// Velocity of whatever carries us.
+    carry: V3
+    coyote: f32
+    buffer: f32
+    was_jump: bool
+    rising: bool
+    air_jump: bool
+    kick_ready: bool
+    wall_n: V3
+    wall_t: f32
+    air: f32
+    /// Height of the last footing.
+    safe: f32
+    best: f32
+    step: i32
+    mode_t: f32
+    from: V3
+    to: V3
+    span: f32
+    fell_from: f32
+    falls: u32
+    // animation state
+    stride: f32
+    lean_f: f32
+    lean_r: f32
+    squash: f32
+    squash_v: f32
+    flip: f32
+    land: f32
+    stain: f32
+    events: u32
+}
+
+pub fn Player.at(p: V3) -> Player {
+    Player {
+        p: p, v: v3(0.0, 0.0, 0.0), yaw: 0.0, mode: M_CLIMB, grounded: false, on: -1, normal: v3(0.0, 1.0, 0.0)
+        carry: v3(0.0, 0.0, 0.0), coyote: 0.0, buffer: 0.0, was_jump: false, rising: false, air_jump: true, kick_ready: true
+        wall_n: v3(0.0, 0.0, 0.0), wall_t: 0.0, air: 0.0, safe: p.y, best: p.y, step: 0, mode_t: 0.0
+        from: p, to: p, span: 1.0, fell_from: 0.0, falls: 0, stride: 0.0, lean_f: 0.0, lean_r: 0.0
+        squash: 0.0, squash_v: 0.0, flip: 1.0, land: 0.0, stain: 0.0, events: 0
+    }
+}
+
+pub struct World {
+    body: Body
+    ph: Physio
+    pl: Player
+    /// Solid parts within arm's reach this tick.
+    live: Vec<u32>
+    tide: f32
+    tide_v: f32
+    run_t: f32
+    stress: f32
+    stress_bias: f32
+    /// Practice option used by the tests and the attract mode: no tide, falls return to the last hold.
+    gentle: bool
+    sea: Sea
+    rig: Vec<f32>
+    bot: Bot
+    mesh: Mesh
+    splash: Vec<f32>
+    /// What the eyes follow when it is not the climber: the camera of the website's tour.
+    watch: Option<V3>
+}
+
+pub const TIDE_REST: f32 = -1.7
+
+pub fn World.new(seed: u32, body: u32) -> World {
+    let b = Body.generate(seed, body)
+    let start = b.parts[b.path[0].to_u64()].pos
+    let w = World {
+        body: move b, ph: Physio.new(), pl: Player.at(v3(start.x, 0.3, start.z)), live: [], tide: TIDE_REST, tide_v: 0.0
+        run_t: 0.0, stress: 0.1, stress_bias: 0.0, gentle: false, sea: Sea.new(), rig: [], bot: Bot { target: 1, wait: 0.0, stuck: 0.0, side: 1.0, last_p: start }
+        mesh: Mesh { verts: [], index: [] }, splash: [], watch: .None
+    }
+    for _ in 0..RIG_FLOATS { w.rig.push(0.0) }
+    // Let the circulation settle before anyone looks at it.
+    for _ in 0..480 { w.ph.step(0.0166667, 0.1) }
+    w.pl.yaw = heading_to(w.body, 0, 1)
+    w
+}
+
+pub fn heading_to(b: Body, i: u64, j: u64) -> f32 {
+    let d = b.parts[b.path[j].to_u64()].pos.sub(b.parts[b.path[i].to_u64()].pos)
+    d.x.atan2(d.z)
+}
+
+/// Refresh poses near the climber and collect what can be touched.
+fn World.gather(mut w: World, dt: f32) {
+    w.live.clear()
+    let eye = v3(w.pl.p.x, w.pl.p.y + 1.5, w.pl.p.z)
+    let (lo, hi) = w.body.near(w.pl.p.y, 26.0)
+    for i in lo..hi {
+        let on = w.pl.on == i.to_i64() && w.pl.grounded
+        w.body.parts[i].pose(w.ph, dt, on, eye)
+        let p = w.body.parts[i]
+        if !p.solid || p.gone { continue }
+        let c = p.at.mad(p.now.y, centre(p.kind) * p.scale.y)
+        if c.sub(eye).len() < p.reach() + 3.5 { w.live.push(i.to_u32()) }
+    }
+}
+
+/// Nearest hit along a ray against live parts, or `far`.
+pub fn World.ray(w: World, o: V3, d: V3, far: f32, skin: f32) -> f32 {
+    let t: f32 = 0.0
+    for _ in 0..56 {
+        let q = o.mad(d, t)
+        let m: f32 = far
+        for i in w.live {
+            let p = w.body.parts[i.to_u64()]
+            let c = p.at.mad(p.now.y, centre(p.kind) * p.scale.y)
+            let b = c.sub(q).len() - p.reach()
+            if b > m { continue }
+            m = m.min(if b > 0.6 { b } else { p.quick(q) - skin })
+        }
+        if m < 0.012 { return t }
+        t += m.max(0.02)
+        if t >= far { return far }
+    }
+    t.min(far)
+}
+
+struct Touch { push: V3, n: V3, d: f32, part: i64 }
+
+/// Resolve one collision sphere at `q`; returns the summed push and the most upward contact.
+fn World.touch(w: World, q: V3, r: f32) -> Touch {
+    let out = Touch { push: v3(0.0, 0.0, 0.0), n: v3(0.0, -1.0, 0.0), d: 0.0, part: -1 }
+    for i in w.live {
+        let p = w.body.parts[i.to_u64()]
+        let c = p.at.mad(p.now.y, centre(p.kind) * p.scale.y)
+        if c.sub(q).len() > p.reach() + r { continue }
+        let (d, n) = p.probe(q)
+        if d >= r { continue }
+        out.push = out.push.mad(n, (r - d).min(0.5))
+        if n.y > out.n.y || out.part < 0 {
+            out.n = n
+            out.d = d
+            out.part = i.to_i64()
+        }
+    }
+    out
+}
+
+/// Keep a point inside the cavity. Returns the inward normal when it touched.
+fn World.contain(mut w: World, r: f32) -> bool {
+    let c = w.body.axis(w.pl.p.y)
+    let dx = w.pl.p.x - c.x
+    let dz = w.pl.p.z - c.z
+    let rad = (dx * dx + dz * dz).sqrt()
+    if rad < 5.0 { return false }
+    let lim = w.body.wall(dx.atan2(dz), w.pl.p.y) - r
+    if rad <= lim { return false }
+    let nx = dx / rad
+    let nz = dz / rad
+    w.pl.p.x -= nx * (rad - lim)
+    w.pl.p.z -= nz * (rad - lim)
+    let out = w.pl.v.x * nx + w.pl.v.z * nz
+    if out > 0.0 {
+        w.pl.v.x -= nx * out
+        w.pl.v.z -= nz * out
+    }
+    w.pl.wall_n = v3(0.0 - nx, 0.0, 0.0 - nz)
+    w.pl.wall_t = 0.14
+    true
+}
+
+/// How close the local pulse is to its peak: jump on it for a higher leap.
+pub fn World.on_beat(w: World) -> bool {
+    let d = (w.pl.p.y - HEART_Y).abs() / WAVE
+    let a = w.ph.pulse_at(d)
+    a > 0.72 || w.ph.pulse_at((d - 0.10).max(0.0)) > 0.85
+}
+
+pub fn World.tick(mut w: World, input: Input, dt: f32) {
+    let gap = w.pl.p.y - w.tide
+    let near: f32 = if w.gentle { 0.0 } else { smooth(26.0, 3.0, gap) }
+    let want = sat(0.06 + 0.26 * (w.pl.p.y / HEIGHT) + 0.8 * near + w.stress_bias + (if w.pl.mode == M_PLUNGE { 1.0 } else { 0.0 }))
+    w.stress += (want - w.stress) * approach(1.6, dt)
+    // Where we stand, in the footing's own frame, before it moves.
+    let held = w.pl.grounded && w.pl.on >= 0
+    let local = v3(0.0, 0.0, 0.0)
+    if held {
+        let g = w.body.parts[w.pl.on.to_u64()]
+        let q = g.now.to_local(w.pl.p.sub(g.at))
+        local = v3(q.x / g.scale.x, q.y / g.scale.y, q.z / g.scale.z)
+    }
+    w.ph.step(dt, w.stress)
+    w.gather(dt)
+    w.pl.mode_t += dt
+    if w.pl.mode == M_CLIMB || w.pl.mode == M_VAULT { w.run_t += dt }
+    w.flow_tide(dt)
+    w.pl.land *= 1.0 - approach(7.0, dt)
+    w.pl.squash_v += ((0.0 - w.pl.squash) * 240.0 - w.pl.squash_v * 17.0) * dt
+    w.pl.squash += w.pl.squash_v * dt
+    match w.pl.mode {
+        0 => w.climb(input, dt, held, local)
+        1 => w.vault(dt)
+        2 => w.plunge(dt)
+        3 => w.drown()
+        _ => {
+            // Lifted out through the crown.
+            let k = w.pl.mode_t
+            let c = w.body.axis(w.pl.p.y)
+            w.pl.v = v3((c.x - w.pl.p.x) * 0.9, 1.0 + k * 3.4, (c.z - w.pl.p.z) * 0.9)
+            w.pl.p = w.pl.p.mad(w.pl.v, dt)
+            w.pl.grounded = false
+            w.pl.air += dt
+        }
+    }
+    w.pl.was_jump = input.jump
+}
+
+fn World.flow_tide(mut w: World, dt: f32) {
+    if w.gentle { return }
+    if w.pl.mode >= M_PLUNGE {
+        if w.pl.mode != M_ESCAPE {
+            // The blood drains ahead of you so there is always somewhere to land.
+            w.tide += (TIDE_REST - w.tide) * approach(3.4, dt)
+            w.tide = w.tide.min((w.pl.p.y - 1.0).max(TIDE_REST))
+        }
+        w.tide_v = 0.0
+        return
+    }
+    let k = w.pl.p.y / HEIGHT
+    let lead = w.pl.p.y - w.tide
+    let base = 0.20 + 0.38 * k + 0.12 * w.body.body.to_f32()
+    let v: f32 = if w.run_t < 10.0 { 0.0 } else { base + 0.05 * (lead - 38.0).max(0.0) }
+    w.tide_v += (v - w.tide_v) * approach(0.8, dt)
+    // It rises in surges, one per heartbeat.
+    w.tide += w.tide_v * dt * (0.55 + 0.9 * sat(w.ph.pulse_now()))
+}
+
+fn World.fall_away(mut w: World) {
+    if w.pl.mode >= M_PLUNGE { return }
+    if w.gentle {
+        let i = w.pl.hold()
+        let g = w.body.parts[w.body.path[i].to_u64()]
+        w.pl.falls += 1
+        w.pl.p = v3(g.pos.x, g.pos.y + 0.8, g.pos.z)
+        w.pl.v = v3(0.0, 0.0, 0.0)
+        w.pl.safe = w.pl.p.y
+        w.pl.air_jump = true
+        return
+    }
+    w.pl.mode = M_PLUNGE
+    w.pl.mode_t = 0.0
+    w.pl.from = w.pl.p
+    w.pl.fell_from = w.pl.best_now()
+    w.pl.falls += 1
+    w.pl.grounded = false
+    w.pl.on = -1
+    let h = (w.pl.p.y - TIDE_REST).max(0.0)
+    w.pl.span = 1.0 + 3.4 * (h / HEIGHT).sqrt()
+    w.pl.events |= E_PLUNGE
+}
+
+fn Player.best_now(p: Player) -> f32 { p.safe.max(p.p.y) }
+/// The climb step the player last stood on, as an index.
+@inline
+fn Player.hold(p: Player) -> u64 { if p.step > 0 { p.step.to_u64() } else { 0 } }
+
+fn World.jump(mut w: World, speed: f32, bit: u32) {
+    let k: f32 = 1.0
+    if w.on_beat() && bit == E_JUMP {
+        k = 1.10
+        w.pl.events |= E_PULSE
+    }
+    w.pl.v.y = speed * k + clampf(w.pl.carry.y, 0.0, 6.0) * 0.8
+    w.pl.grounded = false
+    w.pl.on = -1
+    w.pl.coyote = 0.0
+    w.pl.buffer = 0.0
+    w.pl.rising = true
+    w.pl.squash_v += 3.2
+    w.pl.events |= bit
+}
+
+fn World.climb(mut w: World, input: Input, dt: f32, held: bool, local: V3) {
+    let wish = v3(input.x, 0.0, input.z)
+    let mag = wish.len().min(1.0)
+    let dir = if mag > 0.05 { wish.norm() } else { v3(0.0, 0.0, 0.0) }
+    let pressed = input.jump && !w.pl.was_jump
+    if pressed { w.pl.buffer = 0.14 } else { w.pl.buffer = (w.pl.buffer - dt).max(0.0) }
+    w.pl.wall_t = (w.pl.wall_t - dt).max(0.0)
+    let was_ground = w.pl.grounded
+    // Ride whatever we are standing on.
+    if held {
+        let g = w.body.parts[w.pl.on.to_u64()]
+        if g.gone {
+            w.pl.grounded = false
+            w.pl.on = -1
+        } else {
+            let s = if g.kind == K_EYE { w.pl.p } else { g.at.add(g.now.to_world(v3(local.x * g.scale.x, local.y * g.scale.y, local.z * g.scale.z))) }
+            let d = s.sub(w.pl.p)
+            if d.len() < 1.2 {
+                w.pl.p = s
+                w.pl.carry = w.pl.carry.lerp(d.mul(1.0 / dt), 0.35)
+            }
+            if g.move_as == S_GUT {
+                let push = squeeze_at(w.ph, g.phase, local.x * g.scale.x)
+                w.pl.p = w.pl.p.mad(g.now.x, push * dt)
+            }
+        }
+    } else {
+        w.pl.carry = w.pl.carry.mul(1.0 - approach(1.5, dt))
+    }
+    w.jets()
+    // Horizontal momentum. Exponential approach keeps it smooth at any frame rate.
+    let top: f32 = if input.sprint { SPRINT } else { RUN }
+    let goal = dir.mul(top * mag)
+    let rate: f32 = if w.pl.grounded { if mag > 0.05 { 13.0 } else { 15.0 } } else { if mag > 0.05 { 4.6 } else { 0.5 } }
+    let k = approach(rate, dt)
+    w.pl.v.x += (goal.x - w.pl.v.x) * k
+    w.pl.v.z += (goal.z - w.pl.v.z) * k
+    // Gravity is shaped: light while you hold, lighter at the apex, heavy on the way down.
+    if !w.pl.grounded {
+        let g = GRAVITY
+        if w.pl.v.y > 0.0 {
+            if w.pl.rising && !input.jump { g *= 2.1 } else { g *= 0.82 }
+        } else { g *= 1.32 }
+        if w.pl.v.y.abs() < 1.5 && input.jump { g *= 0.55 }
+        w.pl.v.y = (w.pl.v.y - g * dt).max(-46.0)
+        w.pl.air += dt
+        w.pl.coyote = (w.pl.coyote - dt).max(0.0)
+        if w.pl.v.y <= 0.0 { w.pl.rising = false }
+    } else {
+        w.pl.air = 0.0
+        w.pl.coyote = 0.11
+        w.pl.air_jump = true
+        w.pl.kick_ready = true
+    }
+    // Jumps: ground, then wall kick, then one in the air.
+    if w.pl.buffer > 0.0 {
+        if w.pl.grounded || w.pl.coyote > 0.0 {
+            let springy = w.pl.on >= 0 && w.body.parts[w.pl.on.to_u64()].move_as == S_SPRING
+            w.jump(if springy { 12.4 } else { JUMP }, E_JUMP)
+        } else if w.pl.wall_t > 0.0 && w.pl.kick_ready && pressed {
+            let n = w.pl.wall_n
+            w.jump(JUMP2, E_KICK)
+            w.pl.v.x = w.pl.v.x * 0.3 + n.x * 6.2
+            w.pl.v.z = w.pl.v.z * 0.3 + n.z * 6.2
+            w.pl.kick_ready = false
+        } else if w.pl.air_jump && pressed {
+            w.pl.air_jump = false
+            w.jump(JUMP2, E_DOUBLE)
+            w.pl.flip = 0.0
+            // Let the second jump redirect you.
+            if mag > 0.05 {
+                w.pl.v.x = mix(w.pl.v.x, goal.x, 0.45)
+                w.pl.v.z = mix(w.pl.v.z, goal.z, 0.45)
+            }
+        }
+    }
+    w.pl.p = w.pl.p.mad(w.pl.v, dt)
+    if !w.pl.grounded { w.pl.p = w.pl.p.mad(v3(w.pl.carry.x, 0.0, w.pl.carry.z), dt * 0.85) }
+    w.collide(dt, dir, mag, was_ground)
+    // Turn to face travel.
+    if mag > 0.05 {
+        let to = dir.x.atan2(dir.z)
+        w.pl.yaw = wrap_pi(w.pl.yaw + wrap_pi(to - w.pl.yaw) * approach(if w.pl.grounded { 15.0 } else { 8.0 }, dt))
+    }
+    let sp = w.pl.v.flat()
+    let f = v3(w.pl.yaw.sin(), 0.0, w.pl.yaw.cos())
+    let ax = goal.x - w.pl.v.x
+    let az = goal.z - w.pl.v.z
+    w.pl.lean_f += ((ax * f.x + az * f.z) * 0.035 + sp * 0.018 - w.pl.lean_f) * approach(9.0, dt)
+    w.pl.lean_r += ((ax * f.z - az * f.x) * 0.045 - w.pl.lean_r) * approach(9.0, dt)
+    w.pl.flip = (w.pl.flip + dt * 2.3).min(1.0)
+    if w.pl.grounded {
+        let before = w.pl.stride
+        w.pl.stride += sp * dt * (if input.sprint { 1.75 } else { 2.05 })
+        if (before / PI).floor() != (w.pl.stride / PI).floor() && sp > 1.0 { w.pl.events |= E_STEP }
+        if w.pl.stride > TAU * 64.0 { w.pl.stride -= TAU * 64.0 }
+    }
+    // Blood gets on you, and more of it the higher you go.
+    w.pl.stain = (w.pl.stain + dt * 0.006 * gore(w.pl.p.y, w.body.body)).min(1.0)
+    if !w.gentle && w.pl.p.y < w.tide - 0.25 { w.fall_away() }
+    if w.pl.safe - w.pl.p.y > MERCY && !w.pl.grounded { w.fall_away() }
+    if w.gentle && w.pl.p.y < -6.0 { w.fall_away() }
+}
+
+/// A severed artery throws you when the pulse peaks. Being over the mouth is enough.
+fn World.jets(mut w: World) {
+    if w.pl.v.y > 3.0 { return }
+    for i in w.live {
+        let g = w.body.parts[i.to_u64()]
+        if g.kind != K_JET { continue }
+        let dy = w.pl.p.y - g.at.y
+        if dy < -0.3 || dy > 0.7 || v3(w.pl.p.x - g.at.x, 0.0, w.pl.p.z - g.at.z).len() > 0.95 { continue }
+        if w.ph.pulse_at((g.pos.y - HEART_Y).abs() / WAVE) < 0.70 { continue }
+        w.pl.v = v3(w.pl.v.x * 0.5, 21.6, w.pl.v.z * 0.5)
+        w.pl.grounded = false
+        w.pl.on = -1
+        w.pl.air_jump = true
+        w.pl.rising = false
+        w.pl.coyote = 0.0
+        w.pl.flip = 0.0
+        w.pl.safe = w.pl.safe.max(g.at.y)
+        if g.step >= 0 { w.pl.step = g.step }
+        w.pl.events |= E_JET
+    }
+}
+
+fn World.collide(mut w: World, dt: f32, dir: V3, mag: f32, was_ground: bool) {
+    let impact = w.pl.v.y
+    let y0 = w.pl.p.y
+    let rest: i64 = -1
+    let ground: i64 = -1
+    let gn = v3(0.0, 1.0, 0.0)
+    let steep = v3(0.0, 0.0, 0.0)
+    let blocked: bool = false
+    for _ in 0..3 {
+        let foot = w.touch(v3(w.pl.p.x, w.pl.p.y + FOOT_R, w.pl.p.z), FOOT_R)
+        if foot.part >= 0 {
+            w.pl.p = w.pl.p.add(foot.push)
+            let into = w.pl.v.dot(foot.n)
+            if foot.n.y > 0.52 {
+                ground = foot.part
+                gn = foot.n
+                if into < 0.0 && w.pl.v.y <= 0.5 { w.pl.v.y = 0.0 - (w.pl.v.x * foot.n.x + w.pl.v.z * foot.n.z) / foot.n.y }
+            } else {
+                if into < 0.0 { w.pl.v = w.pl.v.mad(foot.n, 0.0 - into) }
+                steep = foot.n
+                blocked = true
+                rest = foot.part
+            }
+        }
+        let chest = w.touch(v3(w.pl.p.x, w.pl.p.y + CHEST_Y, w.pl.p.z), CHEST_R)
+        if chest.part >= 0 {
+            w.pl.p = w.pl.p.add(chest.push)
+            let into = w.pl.v.dot(chest.n)
+            if into < 0.0 { w.pl.v = w.pl.v.mad(chest.n, 0.0 - into) }
+            if chest.n.y < 0.5 && chest.n.y > -0.6 {
+                steep = chest.n
+                blocked = true
+            }
+        }
+        if foot.part < 0 && chest.part < 0 { break }
+    }
+    let hug = w.contain(FOOT_R)
+    if blocked {
+        w.pl.wall_n = v3(steep.x, 0.0, steep.z).norm()
+        w.pl.wall_t = 0.14
+    }
+    // Wedged between two steep sides and not sinking: that is footing too.
+    if ground < 0 && rest >= 0 && impact < 0.0 && impact > -3.0 && w.pl.p.y > y0 - 0.002 { ground = rest }
+    // Follow the surface down small dips instead of skipping off them.
+    if ground < 0 && was_ground && w.pl.v.y <= 0.6 && !w.pl.rising {
+        let t = w.ray(v3(w.pl.p.x, w.pl.p.y + 0.6, w.pl.p.z), v3(0.0, -1.0, 0.0), 1.05, 0.0)
+        if t < 1.0 {
+            w.pl.p.y -= t - 0.6
+            let snap = w.touch(v3(w.pl.p.x, w.pl.p.y + FOOT_R - 0.02, w.pl.p.z), FOOT_R + 0.04)
+            if snap.part >= 0 && snap.n.y > 0.35 {
+                ground = snap.part
+                gn = snap.n
+                w.pl.v.y = 0.0
+            }
+        }
+    }
+    if ground >= 0 && impact <= 1.0 {
+        let i = ground.to_u64()
+        let part = w.body.parts[i]
+        if !w.pl.grounded {
+            let hit = 0.0 - impact
+            w.pl.land = sat(hit / 22.0)
+            w.pl.squash_v -= hit * 0.42
+            if hit > 1.5 {
+                w.pl.events |= E_LAND
+                w.burst(w.pl.p, sat(hit / 20.0))
+            }
+            w.pl.flip = 1.0
+            if part.move_as == S_CRUMBLE && part.timer <= 0.0 { w.pl.events |= E_CRUMBLE }
+            w.body.parts[i].sink_v += hit * (if part.move_as == S_FLOAT || part.move_as == S_SWAY { 0.16 } else { 0.05 })
+            // Cartilage gives it back.
+            if part.move_as == S_SPRING && hit > 3.0 {
+                w.pl.v.y = clampf(hit * 0.62, 5.5, 11.5)
+                w.pl.events |= E_BOUNCE
+                w.pl.air_jump = true
+                w.pl.safe = w.pl.p.y
+                w.pl.rising = false
+                if part.step >= 0 { w.pl.step = part.step }
+                return
+            }
+        }
+        w.pl.grounded = true
+        w.pl.on = ground
+        w.pl.normal = gn
+        w.pl.safe = w.pl.p.y
+        w.pl.best = w.pl.best.max(w.pl.p.y)
+        if part.step >= 0 {
+            w.pl.step = part.step
+            if part.step.to_u64() + 1 == w.body.path.len() && w.pl.mode == M_CLIMB {
+                w.pl.mode = M_ESCAPE
+                w.pl.mode_t = 0.0
+                w.pl.events |= E_ESCAPE
+            }
+        }
+    } else {
+        w.pl.grounded = false
+        w.pl.on = -1
+        if (blocked || hug) && mag > 0.3 && w.pl.v.y < 5.0 { w.try_vault(dir) }
+    }
+    let _ = dt
+}
+
+/// Pull up onto a ledge when we hit its side while moving into it.
+fn World.try_vault(mut w: World, dir: V3) {
+    if dir.dot(w.pl.wall_n) > -0.2 { return }
+    let ahead = w.pl.p.mad(dir, 0.62)
+    let t = w.ray(v3(ahead.x, w.pl.p.y + 2.35, ahead.z), v3(0.0, -1.0, 0.0), 2.3, 0.0)
+    let h = 2.35 - t
+    if h < 0.30 || h > 1.75 { return }
+    let top = v3(ahead.x, w.pl.p.y + h, ahead.z)
+    let n = w.touch(v3(top.x, top.y + FOOT_R - 0.03, top.z), FOOT_R + 0.02)
+    if n.part >= 0 && n.n.y < 0.42 { return }
+    // Need room to stand up.
+    let head = w.touch(v3(top.x, top.y + CHEST_Y + 0.05, top.z), CHEST_R - 0.06)
+    if head.part >= 0 { return }
+    w.pl.mode = M_VAULT
+    w.pl.mode_t = 0.0
+    w.pl.from = w.pl.p
+    w.pl.to = v3(top.x, top.y + 0.04, top.z)
+    w.pl.span = 0.17 + 0.11 * h
+    w.pl.v = v3(dir.x * 4.6, 0.0, dir.z * 4.6)
+    w.pl.air_jump = true
+    w.pl.events |= E_VAULT
+}
+
+fn World.vault(mut w: World, dt: f32) {
+    let t = sat(w.pl.mode_t / w.pl.span)
+    // Up first, then over: two eased curves that share their ends, so speed never pops.
+    let up = 1.0 - (1.0 - sat(t * 1.35)) * (1.0 - sat(t * 1.35))
+    let fw = smooth(0.25, 1.0, t)
+    let a = w.pl.from
+    let b = w.pl.to
+    w.pl.p = v3(mix(a.x, b.x, fw), mix(a.y, b.y, up), mix(a.z, b.z, fw))
+    w.pl.air = 0.0
+    w.pl.flip = 1.0
+    if t >= 1.0 {
+        w.pl.mode = M_CLIMB
+        w.pl.grounded = false
+        w.pl.coyote = 0.1
+        w.pl.safe = w.pl.p.y
+    }
+    let _ = dt
+}
+
+/// Lateral offset of the free-fall line that threads between the middle and the climb.
+fn World.chute(w: World, y: f32, a: f32) -> V3 {
+    let c = w.body.axis(y)
+    let r = blend_zone(clampf(y, 0.0, HEIGHT - 1.0), true) - 3.3
+    v3(c.x + r * a.sin(), y, c.z + r * a.cos())
+}
+
+/// No checkpoints. The whole way down, past everything you climbed.
+fn World.plunge(mut w: World, dt: f32) {
+    let t = sat(w.pl.mode_t / w.pl.span)
+    // Continue the fall we were in, then terminal rush.
+    let e = mix(t, t * t, 0.72)
+    let y = mix(w.pl.from.y, TIDE_REST - 0.6, e)
+    let c0 = w.body.axis(w.pl.from.y)
+    let a0 = (w.pl.from.x - c0.x).atan2(w.pl.from.z - c0.z)
+    let q = w.chute(y, a0 + 0.9 * t * w.pl.span * 0.4)
+    let k = smooth(0.0, 0.22, t)
+    let n = v3(mix(w.pl.from.x, q.x, k), y, mix(w.pl.from.z, q.z, k))
+    w.pl.v = n.sub(w.pl.p).mul(1.0 / dt.max(0.0001))
+    w.pl.p = n
+    w.pl.air += dt
+    w.pl.stain = (w.pl.stain + dt * 0.12).min(1.0)
+    if t >= 1.0 {
+        w.pl.mode = M_DROWN
+        w.pl.mode_t = 0.0
+        w.pl.events |= E_SPLASH
+        w.sea.strike(n.x, n.z, 2.4, -3.4)
+        w.burst(v3(n.x, TIDE_REST + 0.2, n.z), 1.0)
+        w.burst(v3(n.x, TIDE_REST + 0.4, n.z), 1.0)
+    }
+}
+
+fn World.drown(mut w: World) {
+    w.pl.v = v3(0.0, 0.0, 0.0)
+    w.pl.p.y = TIDE_REST - 0.6 - w.pl.mode_t * 0.7
+    if w.pl.mode_t > 1.25 {
+        let s = w.body.parts[w.body.path[0].to_u64()].pos
+        w.pl.mode = M_CLIMB
+        w.pl.mode_t = 0.0
+        w.pl.p = v3(s.x, 0.35, s.z)
+        w.pl.safe = 0.3
+        w.pl.step = 0
+        w.pl.yaw = heading_to(w.body, 0, 1)
+        w.pl.stain = w.pl.stain.max(0.35)
+        w.run_t = 0.0
+        w.tide = TIDE_REST
+        w.pl.events |= E_RISE
+        w.sea.strike(s.x + 2.0, s.z, 2.0, 1.4)
+    }
+}
+
+/// Ask the particle fluid for a splash: position, strength.
+fn World.burst(mut w: World, p: V3, k: f32) {
+    if w.splash.len() > 60 { return }
+    w.splash.push(p.x)
+    w.splash.push(p.y)
+    w.splash.push(p.z)
+    w.splash.push(k)
+}

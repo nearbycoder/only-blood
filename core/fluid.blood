@@ -1,0 +1,465 @@
+/// Blood as particles: viscoelastic SPH with double-density relaxation (after Clavet, Beaudoin and
+/// Poulin, 2005), colliding with the same anatomy fields as the climber.
+///
+/// Runs in a worker with its own module instance, so the picture never waits for it.
+namespace ob
+
+pub const DROPS: u64 = 7200
+/// Interaction radius in metres.
+pub const H: f32 = 0.20
+pub const DROP_R: f32 = 0.045
+const TABLE: u64 = 16384
+const RING: u64 = 144
+const BANDS: u64 = 96
+const BAND: f32 = 0.35
+/// Floats per collider row: an `ob_parts` instance followed by its kind.
+pub const ROW: u64 = 17
+
+pub struct Fluid {
+    body: Body
+    rng: Rng
+    x: Vec<f32>
+    y: Vec<f32>
+    z: Vec<f32>
+    u: Vec<f32>
+    v: Vec<f32>
+    w: Vec<f32>
+    // positions before the relaxation, for implicit velocity
+    ox: Vec<f32>
+    oy: Vec<f32>
+    oz: Vec<f32>
+    life: Vec<f32>
+    /// Drawn size of each drop, 0 to 1: spray is mostly fine with a few heavy drops.
+    size: Vec<f32>
+    head: Vec<u32>
+    cell: Vec<u32>
+    order: Vec<u32>
+    solids: Vec<Part>
+    /// Cached cavity radius: `BANDS` rings of `RING` samples, filled on demand.
+    rim: Vec<f32>
+    rim_id: Vec<i32>
+    axis: Vec<V3>
+    hits: Vec<f32>
+}
+
+fn zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+pub fn Fluid.new(seed: u32, body: u32) -> Fluid {
+    let f = Fluid {
+        // The fluid only needs the cavity shape, which depends on the mixed seed alone.
+        body: Body { seed: hash(seed ^ hash(body + 77)), body: body, parts: [], path: [], floor: [], wounds: [] }
+        rng: Rng.of(seed, 9)
+        x: Vec.with_capacity<f32>(DROPS), y: Vec.with_capacity<f32>(DROPS), z: Vec.with_capacity<f32>(DROPS)
+        u: Vec.with_capacity<f32>(DROPS), v: Vec.with_capacity<f32>(DROPS), w: Vec.with_capacity<f32>(DROPS)
+        ox: zeros(DROPS), oy: zeros(DROPS), oz: zeros(DROPS), life: Vec.with_capacity<f32>(DROPS), size: Vec.with_capacity<f32>(DROPS)
+        head: [], cell: [], order: [], solids: [], rim: zeros(RING * BANDS), rim_id: [], axis: [], hits: []
+    }
+    for _ in 0..TABLE + 1 { f.head.push(0) }
+    for _ in 0..DROPS {
+        f.cell.push(0)
+        f.order.push(0)
+    }
+    for _ in 0..BANDS {
+        f.rim_id.push(-99999)
+        f.axis.push(v3(0.0, 0.0, 0.0))
+    }
+    f
+}
+
+pub fn Fluid.len(f: Fluid) -> u64 { f.x.len() }
+
+fn Fluid.kill(mut f: Fluid, i: u64) {
+    let last = f.x.len() - 1
+    f.x[i] = f.x[last]
+    f.y[i] = f.y[last]
+    f.z[i] = f.z[last]
+    f.u[i] = f.u[last]
+    f.v[i] = f.v[last]
+    f.w[i] = f.w[last]
+    f.ox[i] = f.ox[last]
+    f.oy[i] = f.oy[last]
+    f.oz[i] = f.oz[last]
+    f.life[i] = f.life[last]
+    f.size[i] = f.size[last]
+    f.x.truncate(last)
+    f.y.truncate(last)
+    f.z.truncate(last)
+    f.u.truncate(last)
+    f.v.truncate(last)
+    f.w.truncate(last)
+    f.life.truncate(last)
+    f.size.truncate(last)
+}
+
+/// Emit `n` drops from a disc of radius `r` at `p`, moving along `d`.
+pub fn Fluid.emit(mut f: Fluid, p: V3, d: V3, n: u32, r: f32, wild: f32) {
+    for _ in 0..n {
+        if f.x.len() >= DROPS { return }
+        let a = f.rng.f() * TAU
+        let q = f.rng.f().sqrt() * r
+        let e = v3(f.rng.f() - 0.5, f.rng.f() - 0.5, f.rng.f() - 0.5).mul(wild * 2.0)
+        let i = f.x.len()
+        // Start each drop part-way into the frame, so a stream is a stream and not a row of puffs.
+        let lead = f.rng.f() * 0.02
+        f.x.push(p.x + q * a.cos() + d.x * lead)
+        f.y.push(p.y + (f.rng.f() - 0.5) * r + d.y * lead)
+        f.z.push(p.z + q * a.sin() + d.z * lead)
+        f.u.push(d.x + e.x)
+        f.v.push(d.y + e.y)
+        f.w.push(d.z + e.z)
+        f.ox[i] = f.x[i]
+        f.oy[i] = f.y[i]
+        f.oz[i] = f.z[i]
+        f.life.push(f.rng.range(3.2, 6.0))
+        let big = f.rng.f()
+        f.size.push(big * big)
+    }
+}
+
+/// A crown splash: a ring of drops thrown up and out.
+pub fn Fluid.crown(mut f: Fluid, p: V3, k: f32) {
+    let n = (30.0 + 420.0 * k).to_u32()
+    for _ in 0..n {
+        let a = f.rng.f() * TAU
+        let s = f.rng.range(0.8, 2.6) * (0.5 + 2.2 * k)
+        let q = v3(p.x + a.sin() * 0.3, p.y + 0.06, p.z + a.cos() * 0.3)
+        f.emit(q, v3(a.sin() * s, f.rng.range(0.6, 3.2) * (0.45 + 1.9 * k), a.cos() * s), 1, 0.14, 0.55)
+    }
+}
+
+@inline
+@overflow(wrap)
+fn bucket(x: i32, y: i32, z: i32) -> u64 {
+    ((x * 73856093) ^ (y * 19349663) ^ (z * 83492791)).to_u32().to_u64() & (TABLE - 1)
+}
+
+/// Counting sort of drops into hashed cells of size `2 H`.
+fn Fluid.index(mut f: Fluid) {
+    let n = f.x.len()
+    for c in 0..TABLE + 1 { f.head[c] = 0 }
+    let inv = 0.5 / H
+    for i in 0..n {
+        let b = bucket((f.x[i] * inv).floor().to_i32(), (f.y[i] * inv).floor().to_i32(), (f.z[i] * inv).floor().to_i32())
+        f.cell[i] = b.to_u32()
+        f.head[b] += 1
+    }
+    let sum: u32 = 0
+    for c in 0..TABLE + 1 {
+        sum += f.head[c]
+        f.head[c] = sum
+    }
+    for i in 0..n {
+        let b = f.cell[i].to_u64()
+        f.head[b] -= 1
+        f.order[f.head[b].to_u64()] = i.to_u32()
+    }
+}
+
+/// Cavity radius from the ring cache, and the axis at that height.
+fn Fluid.rim_at(mut f: Fluid, a: f32, y: f32) -> f32 {
+    let row = (y / BAND).floor().to_i32()
+    let slot = ((row + 9600) % 96).to_u64()
+    if f.rim_id[slot] != row {
+        f.rim_id[slot] = row
+        let h = row.to_f32() * BAND
+        for i in 0..RING { f.rim[slot * RING + i] = f.body.wall(i.to_f32() / RING.to_f32() * TAU, h) }
+        f.axis[slot] = f.body.axis(h)
+    }
+    let t = frac(a / TAU) * RING.to_f32()
+    let i = t.floor()
+    let k = i.to_u64() % RING
+    mix(f.rim[slot * RING + k], f.rim[slot * RING + (k + 1) % RING], t - i)
+}
+
+/// Read collider rows for this step.
+pub fn Fluid.solids_from(mut f: Fluid, rows: [f32], count: u64) {
+    f.solids.clear()
+    for i in 0..count {
+        let b = i * ROW
+        if b + ROW > rows.len() { break }
+        let x = v3(rows[b + 4], rows[b + 5], rows[b + 6])
+        let y = v3(rows[b + 8], rows[b + 9], rows[b + 10])
+        let z = v3(rows[b + 12], rows[b + 13], rows[b + 14])
+        let s = v3(x.len().max(0.001), y.len().max(0.001), z.len().max(0.001))
+        let k = clampf(rows[b + 16], 0.0, 27.0).to_u32()
+        let p = v3(rows[b], rows[b + 1], rows[b + 2])
+        let q = part(k, p, s, Basis { x: x.mul(1.0 / s.x), y: y.mul(1.0 / s.y), z: z.mul(1.0 / s.z) }, 0, true, 0.0)
+        f.solids.push(q)
+    }
+}
+
+/// One step. `who` is the climber's position, `go` their velocity, `sea` the blood level.
+pub fn Fluid.step(mut f: Fluid, dt: f32, who: V3, go: V3, sea: f32) {
+    f.hits.clear()
+    // Retire drops first so indices stay stable for the rest of the step.
+    let i: u64 = 0
+    while i < f.x.len() {
+        f.life[i] -= dt
+        let sunk = f.y[i] < sea
+        if sunk && f.hits.len() < 90 && f.v[i] < -2.0 {
+            f.hits.push(f.x[i])
+            f.hits.push(f.z[i])
+            f.hits.push(f.v[i])
+        }
+        if sunk || f.life[i] <= 0.0 || (f.y[i] - who.y).abs() > 22.0 || !f.x[i].is_finite() {
+            f.kill(i)
+        } else { i += 1 }
+    }
+    let n = f.x.len()
+    if n == 0 { return }
+    for i in 0..n {
+        f.v[i] -= 15.0 * dt
+        // Air drag keeps fine spray from flying like bullets.
+        let k = 1.0 - 0.25 * dt
+        f.u[i] *= k
+        f.w[i] *= k
+        f.ox[i] = f.x[i]
+        f.oy[i] = f.y[i]
+        f.oz[i] = f.z[i]
+        f.x[i] += f.u[i] * dt
+        f.y[i] += f.v[i] * dt
+        f.z[i] += f.w[i] * dt
+    }
+    f.index()
+    f.relax(dt)
+    let inv = 1.0 / dt
+    f.bounce(dt, who, go)
+    for i in 0..n {
+        f.u[i] = clampf((f.x[i] - f.ox[i]) * inv, -28.0, 28.0)
+        f.v[i] = clampf((f.y[i] - f.oy[i]) * inv, -34.0, 28.0)
+        f.w[i] = clampf((f.z[i] - f.oz[i]) * inv, -28.0, 28.0)
+    }
+}
+
+/// Double-density relaxation plus a viscous drift toward neighbours. This is what makes it clump
+/// into strings and sheets rather than scatter like sand.
+fn Fluid.relax(mut f: Fluid, dt: f32) {
+    let inv = 1.0 / H
+    let near: [u32; 40] = [0; 40]
+    let gap: [f32; 40] = [0.0; 40]
+    let dt2 = dt * dt
+    let n = f.x.len()
+    for s in 0..n {
+        let i = f.order[s].to_u64()
+        let px = f.x[i]
+        let py = f.y[i]
+        let pz = f.z[i]
+        let cx = (px * inv * 0.5 - 0.5).floor().to_i32()
+        let cy = (py * inv * 0.5 - 0.5).floor().to_i32()
+        let cz = (pz * inv * 0.5 - 0.5).floor().to_i32()
+        let m: u64 = 0
+        let rho: f32 = 0.0
+        let tight: f32 = 0.0
+        // Eight cells cover the radius because cells are twice as wide and we start half a cell back.
+        for o in 0..8 {
+            let k: i32 = o.to_i32()
+            let b = bucket(cx + (k & 1), cy + ((k >> 1) & 1), cz + ((k >> 2) & 1))
+            let lo = f.head[b].to_u64()
+            let hi = f.head[b + 1].to_u64()
+            for q in lo..hi {
+                let j = f.order[q].to_u64()
+                if m >= 40 { break }
+                if j == i { continue }
+                let dx = f.x[j] - px
+                let dy = f.y[j] - py
+                let dz = f.z[j] - pz
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 >= H * H { continue }
+                let c = 1.0 - d2.sqrt() * inv
+                near[m] = j.to_u32()
+                gap[m] = c
+                m += 1
+                rho += c * c
+                tight += c * c * c
+            }
+        }
+        if m == 0 { continue }
+        // Slight negative pressure below rest density is the surface tension.
+        let p = clampf((rho - 3.2) * 9.0, -7.0, 60.0)
+        let pn = tight * 34.0
+        let mx: f32 = 0.0
+        let my: f32 = 0.0
+        let mz: f32 = 0.0
+        for q in 0..m {
+            let j = near[q].to_u64()
+            let c = gap[q]
+            let dx = f.x[j] - px
+            let dy = f.y[j] - py
+            let dz = f.z[j] - pz
+            let l = (dx * dx + dy * dy + dz * dz).sqrt().max(0.0005)
+            let k = dt2 * (p * c + pn * c * c) * 0.5 / l
+            f.x[j] += dx * k
+            f.y[j] += dy * k
+            f.z[j] += dz * k
+            mx -= dx * k
+            my -= dy * k
+            mz -= dz * k
+            // XSPH-style viscosity, about four times water.
+            let vis = 0.045 * c * dt
+            mx += (f.u[j] - f.u[i]) * vis
+            my += (f.v[j] - f.v[i]) * vis
+            mz += (f.w[j] - f.w[i]) * vis
+        }
+        f.x[i] += mx
+        f.y[i] += my
+        f.z[i] += mz
+    }
+}
+
+/// Tissue, cavity wall and the climber's own body.
+fn Fluid.bounce(mut f: Fluid, dt: f32, who: V3, go: V3) {
+    let n = f.x.len()
+    for s in f.solids {
+        let c = s.at.mad(s.now.y, centre(s.kind) * s.scale.y)
+        let reach = s.reach() + DROP_R
+        let r2 = reach * reach
+        for i in 0..n {
+            let dx = f.x[i] - c.x
+            let dy = f.y[i] - c.y
+            let dz = f.z[i] - c.z
+            if dx * dx + dy * dy + dz * dz > r2 { continue }
+            let p = v3(f.x[i], f.y[i], f.z[i])
+            if s.quick(p) > DROP_R { continue }
+            let (d, g) = s.probe(p)
+            if d >= DROP_R { continue }
+            let push = (DROP_R - d).min(0.4)
+            f.x[i] += g.x * push
+            f.y[i] += g.y * push
+            f.z[i] += g.z * push
+            f.stick(i, g, 0.10)
+        }
+    }
+    for i in 0..n {
+        let dx = f.x[i] - who.x
+        let dz = f.z[i] - who.z
+        let r2 = dx * dx + dz * dz
+        if r2 < 0.12 && f.y[i] > who.y - 0.05 && f.y[i] < who.y + 1.75 {
+            let r = r2.sqrt().max(0.01)
+            let k = (0.35 - r) / r
+            f.x[i] += dx * k * 0.6 + go.x * dt * 0.35
+            f.z[i] += dz * k * 0.6 + go.z * dt * 0.35
+            f.y[i] += go.y.min(4.0) * dt * 0.25
+        }
+        let y = f.y[i]
+        let slot = (((y / BAND).floor().to_i32() + 9600) % 96).to_u64()
+        let ax = f.axis[slot]
+        let ex = f.x[i] - ax.x
+        let ez = f.z[i] - ax.z
+        let rad = (ex * ex + ez * ez).sqrt()
+        if rad < 8.0 { continue }
+        let lim = f.rim_at(ex.atan2(ez), y) - 0.04
+        if rad > lim {
+            let nx = ex / rad
+            let nz = ez / rad
+            f.x[i] -= nx * (rad - lim)
+            f.z[i] -= nz * (rad - lim)
+            f.stick(i, v3(0.0 - nx, 0.0, 0.0 - nz), 0.30)
+        }
+    }
+}
+
+/// Wet contact: remove most of the tangential slip so blood clings and runs instead of skating.
+@inline
+fn Fluid.stick(mut f: Fluid, i: u64, n: V3, k: f32) {
+    let dx = f.x[i] - f.ox[i]
+    let dy = f.y[i] - f.oy[i]
+    let dz = f.z[i] - f.oz[i]
+    let along = dx * n.x + dy * n.y + dz * n.z
+    f.ox[i] += (dx - n.x * along) * k
+    f.oy[i] += (dy - n.y * along) * k
+    f.oz[i] += (dz - n.z * along) * k
+}
+
+@export("ob_fluid_new")
+pub fn ob_fluid_new(seed: u32, body: u32) -> u64 { std.hot.box_new<Fluid>(Fluid.new(seed, body)) }
+
+@export("ob_fluid_drop")
+pub fn ob_fluid_drop(h: u64) -> bool { std.hot.try_box_drop<Fluid>(h) }
+
+/// Step the fluid. `rows` are colliders, `bleeders` come straight from `ob_bleeders`, `splashes`
+/// from `ob_splashes`. Returns the live drop count.
+@export("ob_fluid_step")
+pub fn ob_fluid_step(
+    h: u64, dt: f32, px: f32, py: f32, pz: f32, vx: f32, vy: f32, vz: f32, sea: f32,
+    rows: [f32], bleeders: [f32], splashes: [f32],
+) -> u32 {
+    let .Some(f) = std.hot.try_box_take<Fluid>(h) else { return 0 }
+    defer { std.hot.box_put<Fluid>(h, move f) }
+    f.solids_from(rows, rows.len() / ROW)
+    // Share the budget: the more wounds in view, the thinner each stream.
+    let open = (bleeders.len() / 8).to_f32().max(1.0)
+    let share = (5600.0 / open).min(1300.0)
+    for i in 0..bleeders.len() / 8 {
+        let b = i * 8
+        let p = v3(bleeders[b], bleeders[b + 1], bleeders[b + 2])
+        let d = v3(bleeders[b + 3], bleeders[b + 4], bleeders[b + 5])
+        let flow = bleeders[b + 6]
+        let beat = sat(bleeders[b + 7])
+        if flow > 10.0 {
+            // An artery: a gout on every beat, a dribble between.
+            let k = smooth(0.35, 0.85, beat)
+            let c = 1500.0 * k * dt + 60.0 * dt + f.rng.f()
+            f.emit(p.mad(d, 0.12), d.mul(2.0 + 12.5 * k), c.to_u32(), 0.26, 0.30 + 0.6 * k)
+        } else {
+            let c = share * flow * (0.35 + 0.9 * beat) * dt + f.rng.f()
+            f.emit(p, d.mul(1.0 + 2.6 * beat * flow), c.to_u32(), 0.09, 0.11)
+        }
+    }
+    for i in 0..splashes.len() / 4 { f.crown(v3(splashes[i * 4], splashes[i * 4 + 1], splashes[i * 4 + 2]), splashes[i * 4 + 3]) }
+    let steps: u32 = if dt > 0.02 { 2 } else { 1 }
+    for _ in 0..steps { f.step(dt / steps.to_f32(), v3(px, py, pz), v3(vx, vy, vz), sea) }
+    f.x.len().to_u32()
+}
+
+/// Copy drops as `x, y, z, age` then `vx, vy, vz, size`.
+@export("ob_fluid_read")
+pub fn ob_fluid_read(h: u64, mut o: [f32]) -> u32 {
+    let .Some(f) = std.hot.try_box_take<Fluid>(h) else { return 0 }
+    defer { std.hot.box_put<Fluid>(h, move f) }
+    let n = std.num.min<u64>(f.x.len(), o.len() / 8)
+    for i in 0..n {
+        let b = i * 8
+        o[b] = f.x[i]
+        o[b + 1] = f.y[i]
+        o[b + 2] = f.z[i]
+        o[b + 3] = sat(f.life[i] * 2.0)
+        o[b + 4] = f.u[i]
+        o[b + 5] = f.v[i]
+        o[b + 6] = f.w[i]
+        o[b + 7] = f.size[i]
+    }
+    n.to_u32()
+}
+
+/// Drops that fell into the sea this step, as `x, z, speed`.
+@export("ob_fluid_hits")
+pub fn ob_fluid_hits(h: u64, mut o: [f32]) -> u32 {
+    let .Some(f) = std.hot.try_box_take<Fluid>(h) else { return 0 }
+    defer { std.hot.box_put<Fluid>(h, move f) }
+    let n = std.num.min<u64>(f.hits.len(), o.len())
+    for i in 0..n { o[i] = f.hits[i] }
+    (n / 3).to_u32()
+}
+
+test "a poured column of blood stays finite, piles up and settles" {
+    let f = Fluid.new(5, 0)
+    let slab = part(K_FAT, v3(0.0, 100.0, 0.0), v3(2.0, 1.0, 2.0), Basis.euler(0.0, 0.0, 0.0), 0, true, 0.0)
+    f.solids.push(slab)
+    for i in 0..240 {
+        if i < 120 { f.emit(v3(0.0, 102.0, 0.0), v3(0.0, -2.0, 0.0), 12, 0.15, 0.1) }
+        f.step(0.0166667, v3(9.0, 100.0, 0.0), v3(0.0, 0.0, 0.0), 80.0)
+    }
+    let ok: bool = true
+    let resting: u32 = 0
+    for i in 0..f.len() {
+        if !f.x[i].is_finite() || f.x[i].abs() > 40.0 { ok = false }
+        if f.y[i] > 99.0 && f.v[i].abs() < 1.0 { resting += 1 }
+    }
+    assert ok
+    assert f.len() > 600
+    assert resting > 60
+}

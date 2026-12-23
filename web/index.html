@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Only Blood: climb out of a living body</title>
+<meta name="description" content="A free, open-source climbing game set inside a simulated human body. Start at the heel, get out through the skull. Fall, and you go all the way back down. Written in Blood.">
+<meta name="theme-color" content="#0a0202">
+<meta property="og:title" content="Only Blood">
+<meta property="og:description" content="Climb out of a living body. Fall, and you go all the way back to the heel. Free in your browser.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://nearbycoder.github.io/only-blood/">
+<meta property="og:image" content="https://nearbycoder.github.io/only-blood/img/share.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/sixcaps.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="css/game.css"><link rel="stylesheet" href="css/site.css">
+</head>
+<body>
+<canvas id="stage"></canvas><canvas id="title" aria-hidden="true"></canvas><div class="load"></div>
+
+<aside class="depth" aria-hidden="true"><svg viewBox="-36 -4 72 188"><path class="skin"/><path class="line"/><g class="you"><line x1="-34" x2="34"/><circle r="2.3"/></g></svg><p><b>178</b><span>cm</span></p></aside>
+
+<main>
+  <section class="hero" data-y="531">
+    <h1>Only Blood</h1>
+    <div class="foot"><a class="big" href="play/" data-play>Climb</a><p>You are inside a body, and it is filling with blood. The only way out is the top of the skull. Scroll to see how far down you start.</p></div>
+  </section>
+  <section data-y="506"><div><h2>Cerebrum</h2><p>The last 20 centimetres. Neurons fire under your feet, and the eyes follow you.</p></div></section>
+  <section data-y="459" class="r"><div><h2>Fauces</h2><p>The throat is the narrowest part of the climb. There is nowhere to land but the next hold.</p></div></section>
+  <section data-y="411"><div><h2>Cor</h2><p>The heart is a working pump: four chambers, four valves, solved 2,000 times a second. Its valves are your platforms, and they shut when it beats.</p></div></section>
+  <section data-y="350" class="r"><div><h2>Pulmones</h2><p>When the body breathes in, the ribs lift, and so do you. When you panic, it breathes faster.</p></div></section>
+  <section data-y="292"><div><h2>Viscera</h2><p>Stomach, liver, kidneys. Cut arteries here spurt once per heartbeat, hard enough to throw you ten metres up.</p></div></section>
+  <section data-y="228" class="r"><div><h2>Intestina</h2><p>The gut squeezes in slow waves. Stand still and it carries you off the edge.</p></div></section>
+  <section data-y="172"><div><h2>Femur</h2><p>Up here you can still catch a short fall. A long one takes everything.</p></div></section>
+  <section data-y="118" class="r"><div><h2>Genu</h2><p>The knee is cartilage. It gives under you, then gives back.</p></div></section>
+  <section data-y="66"><div><h2>Crus</h2><p>Muscle twitches when you touch it. Every body is grown from its blood type, so no two climbs match.</p></div></section>
+  <section data-y="9" class="end"><div><h2>Calx</h2><p>The heel. All the blood you just fell past ends up here, and so will you.</p><a class="big" href="play/" data-play>Climb</a><p class="small">Free, in this browser. Keyboard and mouse, gamepad or touch.</p></div></section>
+  <section data-y="-4" class="under"><div>
+    <h2>It really is written in Blood</h2>
+    <p><a href="https://blood-lang.org/">Blood</a> is a young programming language, and this game is about 3,700 lines of it, compiled to a single WebAssembly file. The circulation, the breathing, the anatomy, the climber and every loose drop are Blood code. JavaScript only draws the result and passes on your key presses.</p>
+    <dl><div><dt>Circulation</dt><dd>A closed loop of four chambers and four valves. The ECG and blood pressure on screen are read from it, and fear raises both.</dd></div><div><dt>Loose blood</dt><dd>Up to 7,200 particles of thick fluid that hit the organs, the walls and you.</dd></div><div><dt>Running blood</dt><dd>A thin-film flow over every wall, and over your visor. The title at the top of this page uses the same equations.</dd></div><div><dt>Rising blood</dt><dd>A wave surface that takes every splash, and climbs after you.</dd></div></dl>
+    <p class="links"><a href="https://github.com/nearbycoder/only-blood">Source on GitHub</a><a href="play/?body=O-0001">Play body O− 0001</a></p>
+    <p class="small">MIT licence. Built in Blood 0.0.19, which is pre-release. Set in Six Caps, IM Fell English and Spline Sans Mono.</p>
+  </div></section>
+</main>
+<script type="module" src="js/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+/// Only Blood: the whole game simulation, written in Blood and compiled to one freestanding
+/// `wasm32-unknown-unknown` module. No capabilities, no host imports, no `unsafe`.
+Package {
+    name: "only-blood"
+    src: "."
+    entry: "ob.version"
+    deps: []
+    caps: []
+    ffi: Ffi { symbols: ["ob_*"] }
+}

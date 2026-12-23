@@ -1,0 +1,104 @@
+/// A climber that plays the real game through the real controller. The tests use it to prove that
+/// generated bodies can be beaten; the attract mode uses it to show off.
+namespace ob
+
+pub struct Bot { target: u64, wait: f32, stuck: f32, side: f32, last_p: V3 }
+
+/// Is a valve cusp going to stay open for the next `need` seconds?
+fn World.open_for(w: World, i: u64, need: f32) -> bool {
+    let p = w.body.parts[i]
+    if p.move_as != S_CUSP { return true }
+    let c = cusp_phase(w.ph, p.phase)
+    let left = need / (w.ph.rr * 8.0)
+    c + left < 0.70 || c > 0.985
+}
+
+pub fn World.drive(mut w: World, dt: f32) -> Input {
+    let q = Input { x: 0.0, z: 0.0, jump: false, sprint: true }
+    let last = w.body.path.len() - 1
+    if w.pl.mode != M_CLIMB {
+        w.bot.stuck = 0.0
+        return q
+    }
+    w.bot.target = std.num.min<u64>(w.pl.hold() + 1, last)
+    let ti = w.body.path[w.bot.target].to_u64()
+    let goal = w.body.parts[ti]
+    let on = w.body.parts[w.body.path[w.pl.hold()].to_u64()]
+    let d = v3(goal.at.x - w.pl.p.x, 0.0, goal.at.z - w.pl.p.z)
+    let dist = d.len()
+    let dir = d.norm()
+    let dy = goal.at.y - w.pl.p.y
+    if w.pl.grounded {
+        // Hold still on a jet until it fires.
+        if on.move_as == S_JET && w.pl.on >= 0 && w.body.parts[w.pl.on.to_u64()].kind == K_JET {
+            let m = v3(on.at.x - w.pl.p.x, 0.0, on.at.z - w.pl.p.z)
+            q.x = clampf(m.x * 2.0, -1.0, 1.0)
+            q.z = clampf(m.z * 2.0, -1.0, 1.0)
+            q.sprint = false
+            return q
+        }
+        let must_go = on.move_as == S_CRUMBLE || (on.move_as == S_CUSP && !w.open_for(w.body.path[w.pl.hold()].to_u64(), 0.9))
+        if !must_go && !w.open_for(ti, 1.7) {
+            let m = v3(on.at.x - w.pl.p.x, 0.0, on.at.z - w.pl.p.z)
+            q.x = clampf(m.x * 1.2, -1.0, 1.0)
+            q.z = clampf(m.z * 1.2, -1.0, 1.0)
+            q.sprint = false
+            return q
+        }
+        q.x = dir.x
+        q.z = dir.z
+        // Jump when the ground runs out ahead, or when something is in the way.
+        let look: f32 = 0.45
+        let fw = w.pl.p.mad(dir, look)
+        let below = w.ray(v3(fw.x, fw.y + 0.5, fw.z), v3(0.0, -1.0, 0.0), 1.4, 0.0)
+        if (dist - w.bot.wait).abs() > 0.06 {
+            w.bot.wait = dist
+            w.bot.stuck = 0.0
+        } else { w.bot.stuck += dt }
+        if (below > 1.1 && dy > -1.2) || w.bot.stuck > 0.2 || (dist < 2.2 && dy > -0.6) {
+            q.jump = !w.pl.was_jump
+            w.bot.stuck = 0.0
+        }
+    } else if on.move_as == S_JET && w.pl.v.y < 5.0 && w.pl.p.y < on.at.y + 2.6 {
+        // Still settling onto the jet.
+        q.x = clampf((on.at.x - w.pl.p.x) * 1.5, -1.0, 1.0)
+        q.z = clampf((on.at.z - w.pl.p.z) * 1.5, -1.0, 1.0)
+    } else {
+        // Steer to arrive over the middle with little sideways speed left.
+        let g = GRAVITY * 1.2
+        let disc = w.pl.v.y * w.pl.v.y - 2.0 * g * dy
+        let t = if disc > 0.0 { (w.pl.v.y + disc.sqrt()) / g } else { 0.0 }
+        let want = if t > 0.05 { (dist / t).min(SPRINT) } else { SPRINT }
+        q.x = dir.x * want / SPRINT
+        q.z = dir.z * want / SPRINT
+        q.jump = w.pl.rising
+        let short = disc <= 0.0 || dist - 0.5 > SPRINT * 0.86 * t
+        if w.pl.air_jump && w.pl.coyote <= 0.0 && short && w.pl.v.y < 1.2 { q.jump = !w.pl.was_jump }
+    }
+    w.bot.last_p = w.pl.p
+    q
+}
+
+test "bodies can be climbed heel to crown by an honest climber" (seed: u64) {
+    let s = (seed & 1023).to_u32()
+    let w = World.new(s, 0)
+    w.gentle = true
+    let dt: f32 = 0.0083333
+    let frames: u64 = 0
+    let worst: u32 = 0
+    let at_step: i32 = 0
+    let falls_here: u32 = 0
+    while w.pl.mode != M_ESCAPE && frames < 160000 {
+        let before = w.pl.falls
+        let q = w.drive(dt)
+        w.tick(q, dt)
+        w.splash.clear()
+        w.pl.events = 0
+        if w.pl.step > at_step { at_step = w.pl.step; falls_here = 0 }
+        if w.pl.falls != before { falls_here += 1 }
+        if falls_here > worst { worst = falls_here }
+        frames += 1
+    }
+    let _ = dbg("seed $s reached ${w.pl.step} of ${w.body.path.len()} in ${frames.to_f32() * dt} s, falls ${w.pl.falls}, worst step $worst, kind ${w.body.parts[w.body.path[std.num.min<u64>(at_step.to_u64() + 1, w.body.path.len() - 1)].to_u64()].kind}")
+    assert w.pl.mode == M_ESCAPE
+}

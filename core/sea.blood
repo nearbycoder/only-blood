@@ -1,0 +1,70 @@
+/// The blood at the bottom: a damped wave equation on a grid that spans the cavity.
+namespace ob
+
+pub const SEA_N: u64 = 112
+/// World width covered by the grid, metres.
+pub const SEA_W: f32 = 48.0
+
+pub struct Sea { h: Vec<f32>, v: Vec<f32>, acc: f32, tick: u32 }
+
+pub fn Sea.new() -> Sea {
+    let s = Sea { h: [], v: [], acc: 0.0, tick: 0 }
+    for _ in 0..SEA_N * SEA_N {
+        s.h.push(0.0)
+        s.v.push(0.0)
+    }
+    s
+}
+
+/// Push the surface at world `(x, z)` with a soft disc.
+pub fn Sea.strike(mut s: Sea, x: f32, z: f32, radius: f32, speed: f32) {
+    let cell = SEA_W / SEA_N.to_f32()
+    let cx = (x + SEA_W * 0.5) / cell
+    let cz = (z + SEA_W * 0.5) / cell
+    let r = radius / cell
+    let x0 = clampf(cx - r * 2.0, 1.0, 110.0).to_u64()
+    let x1 = clampf(cx + r * 2.0, 1.0, 110.0).to_u64()
+    let z0 = clampf(cz - r * 2.0, 1.0, 110.0).to_u64()
+    let z1 = clampf(cz + r * 2.0, 1.0, 110.0).to_u64()
+    for j in z0..z1 + 1 {
+        for i in x0..x1 + 1 {
+            let dx = (i.to_f32() - cx) / r
+            let dz = (j.to_f32() - cz) / r
+            let d = dx * dx + dz * dz
+            // A dimple with a raised rim, so volume is roughly kept.
+            s.v[i + j * SEA_N] += speed * (1.0 - d) * (0.0 - d * 1.2).exp()
+        }
+    }
+}
+
+pub fn Sea.step(mut s: Sea, dt: f32) {
+    s.acc = (s.acc + dt).min(0.05)
+    let h: f32 = 0.0166667
+    while s.acc >= h {
+        s.acc -= h
+        s.tick = (s.tick + 1) & 65535
+        // Blood is about four times as viscous as water: short waves die fast.
+        let c: f32 = 62.0
+        for j in 1..SEA_N - 1 {
+            for i in 1..SEA_N - 1 {
+                let k = i + j * SEA_N
+                let lap = s.h[k - 1] + s.h[k + 1] + s.h[k - SEA_N] + s.h[k + SEA_N] - 4.0 * s.h[k]
+                let vis = s.v[k - 1] + s.v[k + 1] + s.v[k - SEA_N] + s.v[k + SEA_N] - 4.0 * s.v[k]
+                s.v[k] = (s.v[k] + (lap * c + vis * 2.6) * h) * 0.992
+            }
+        }
+        for k in 0..SEA_N * SEA_N { s.h[k] = clampf((s.h[k] + s.v[k] * h) * 0.9985, -2.5, 2.5) }
+    }
+}
+
+test "a strike makes waves that travel and then die" {
+    let s = Sea.new()
+    s.strike(0.0, 0.0, 1.5, -3.0)
+    for _ in 0..40 { s.step(0.0166667) }
+    let far = s.h[56 + 12 + 56 * SEA_N].abs()
+    assert far > 0.0001
+    for _ in 0..3000 { s.step(0.0166667) }
+    let peak: f32 = 0.0
+    for k in 0..SEA_N * SEA_N { peak = peak.max(s.h[k].abs()) }
+    assert peak < 0.05
+}

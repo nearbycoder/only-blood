@@ -1,0 +1,271 @@
+/// Naive surface nets: turns a field from `anatomy.blood` into a smooth indexed mesh with baked
+/// ambient occlusion and curvature.
+namespace ob
+
+/// Floats per vertex: position, normal, occlusion, curvature.
+pub const VERT: u64 = 8
+
+pub struct Mesh {
+    verts: Vec<f32>
+    index: Vec<u32>
+}
+
+pub fn gradient(kind: u32, p: V3, e: f32) -> V3 {
+    let a = field(kind, v3(p.x + e, p.y - e, p.z - e))
+    let b = field(kind, v3(p.x - e, p.y - e, p.z + e))
+    let c = field(kind, v3(p.x - e, p.y + e, p.z - e))
+    let d = field(kind, v3(p.x + e, p.y + e, p.z + e))
+    v3(a - b - c + d, 0.0 - a - b + c + d, 0.0 - a + b - c + d).norm()
+}
+
+fn occlusion(kind: u32, p: V3, n: V3) -> f32 {
+    let o: f32 = 0.0
+    let w: f32 = 1.0
+    for i in 1..6 {
+        let h = i.to_f32() * 0.07
+        o += (h - field(kind, p.mad(n, h))).max(0.0) * w
+        w *= 0.72
+    }
+    sat(1.0 - o * 1.7)
+}
+
+/// `lod` 0 is full detail; each step halves the grid.
+pub fn build(kind: u32, lod: u32) -> Mesh {
+    let m = Mesh { verts: [], index: [] }
+    let ext = extent(kind)
+    let step = ext.x.max(ext.y).max(ext.z) * 2.0 / (detail(kind) >> lod).to_f32()
+    let nx = (ext.x * 2.0 / step).ceil().to_u64() + 3
+    let ny = (ext.y * 2.0 / step).ceil().to_u64() + 3
+    let nz = (ext.z * 2.0 / step).ceil().to_u64() + 3
+    let org = v3(0.0 - step * (nx - 1).to_f32() * 0.5, 0.0 - step * (ny - 1).to_f32() * 0.5, 0.0 - step * (nz - 1).to_f32() * 0.5)
+    // Anything whose top is at y = 0 hangs below the origin: centre the box on it.
+    let drop = centre(kind)
+    let grid: Vec<f32> = Vec.with_capacity<f32>(nx * ny * nz)
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                grid.push(field(kind, v3(org.x + i.to_f32() * step, org.y + drop + j.to_f32() * step, org.z + k.to_f32() * step)))
+            }
+        }
+    }
+    let ids: Vec<u32> = Vec.with_capacity<u32>(nx * ny * nz)
+    for _ in 0..nx * ny * nz { ids.push(4294967295) }
+    let row = nx
+    let slab = nx * ny
+    for k in 0..nz - 1 {
+        for j in 0..ny - 1 {
+            for i in 0..nx - 1 {
+                let c = i + j * row + k * slab
+                let v: [f32; 8] = [grid[c], grid[c + 1], grid[c + row], grid[c + row + 1], grid[c + slab], grid[c + slab + 1], grid[c + slab + row], grid[c + slab + row + 1]]
+                let inside: u32 = 0
+                for q in 0..8 { if v[q] < 0.0 { inside += 1 } }
+                if inside == 0 || inside == 8 { continue }
+                let sum = v3(0.0, 0.0, 0.0)
+                let n: f32 = 0.0
+                for a in 0..8 {
+                    for bit in 0..3 {
+                        let step_bit: u64 = 1 << bit
+                        if a & step_bit != 0 { continue }
+                        let b = a | step_bit
+                        if (v[a] < 0.0) == (v[b] < 0.0) { continue }
+                        let t = v[a] / (v[a] - v[b])
+                        let base = v3((a & 1).to_f32(), ((a >> 1) & 1).to_f32(), ((a >> 2) & 1).to_f32())
+                        sum = sum.add(match bit {
+                            0 => v3(t, base.y, base.z)
+                            1 => v3(base.x, t, base.z)
+                            _ => v3(base.x, base.y, t)
+                        })
+                        n += 1.0
+                    }
+                }
+                let s = sum.mul(1.0 / n)
+                let p = v3(org.x + (i.to_f32() + s.x) * step, org.y + drop + (j.to_f32() + s.y) * step, org.z + (k.to_f32() + s.z) * step)
+                let g = gradient(kind, p, step * 0.35)
+                // Pull the vertex onto the surface: nets alone round off crisp detail.
+                p = p.mad(g, 0.0 - clampf(field(kind, p), 0.0 - step * 0.5, step * 0.5))
+                let wide = 0.12
+                let curv = (field(kind, p.mad(g, 0.0 - wide)) + wide) / wide
+                ids[c] = (m.verts.len() / VERT).to_u32()
+                m.verts.push(p.x)
+                m.verts.push(p.y)
+                m.verts.push(p.z)
+                m.verts.push(g.x)
+                m.verts.push(g.y)
+                m.verts.push(g.z)
+                m.verts.push(occlusion(kind, p, g))
+                m.verts.push(clampf(curv, -1.0, 1.0))
+            }
+        }
+    }
+    for k in 1..nz - 1 {
+        for j in 1..ny - 1 {
+            for i in 1..nx - 1 {
+                let c = i + j * row + k * slab
+                let a = grid[c] < 0.0
+                if a != (grid[c + 1] < 0.0) { m.quad(ids[c], ids[c - row], ids[c - row - slab], ids[c - slab], a) }
+                if a != (grid[c + row] < 0.0) { m.quad(ids[c], ids[c - slab], ids[c - slab - 1], ids[c - 1], a) }
+                if a != (grid[c + slab] < 0.0) { m.quad(ids[c], ids[c - 1], ids[c - 1 - row], ids[c - row], a) }
+            }
+        }
+    }
+    m
+}
+
+fn Mesh.quad(mut m: Mesh, a: u32, b: u32, c: u32, d: u32, flip: bool) {
+    let bad: u32 = 4294967295
+    if a == bad || b == bad || c == bad || d == bad { return }
+    if flip {
+        m.index.push(a); m.index.push(b); m.index.push(c)
+        m.index.push(a); m.index.push(c); m.index.push(d)
+    } else {
+        m.index.push(a); m.index.push(c); m.index.push(b)
+        m.index.push(a); m.index.push(d); m.index.push(c)
+    }
+}
+
+/// Height of the meshing box centre relative to the local origin.
+pub fn centre(kind: u32) -> f32 {
+    match kind {
+        0 => -0.32
+        1 => -0.36
+        2 => -0.18
+        3 => -0.36
+        4 => -0.55
+        5 => -0.18
+        6 => -0.02
+        7 => -0.68
+        8 => -0.55
+        9 | 22 => -0.24
+        10 => -0.45
+        11 => -0.55
+        12 => -0.38
+        13 => -0.80
+        14 => -0.72
+        15 => -1.50
+        18 => -1.0
+        19 => -1.0
+        20 => -1.15
+        23 => -0.24
+        24 => -0.35
+        25 => -0.1
+        26 => -0.15
+        27 => -0.38
+        _ => 0.0
+    }
+}
+
+test "every tissue meshes closed-ish, finite and with unit normals" {
+    for k in 0..KINDS {
+        let m = build(k, 0)
+        assert m.verts.len() > 300 * VERT
+        assert m.index.len() > 1500
+        assert m.index.len() % 3 == 0
+        let n = m.verts.len() / VERT
+        let bad: u32 = 0
+        for i in 0..n {
+            let l = v3(m.verts[i * VERT + 3], m.verts[i * VERT + 4], m.verts[i * VERT + 5]).len()
+            if !(l > 0.99 && l < 1.01) { bad += 1 }
+            let d = field(k, v3(m.verts[i * VERT], m.verts[i * VERT + 1], m.verts[i * VERT + 2]))
+            if !(d.abs() < 0.12) { bad += 1 }
+        }
+        assert bad == 0
+    }
+}
+
+fn Mesh.vert(mut m: Mesh, p: V3, n: V3, ao: f32, c: f32) {
+    m.verts.push(p.x)
+    m.verts.push(p.y)
+    m.verts.push(p.z)
+    m.verts.push(n.x)
+    m.verts.push(n.y)
+    m.verts.push(n.z)
+    m.verts.push(ao)
+    m.verts.push(c)
+}
+
+fn Body.wall_point(b: Body, a: f32, y: f32) -> V3 {
+    let c = b.axis(y)
+    let r = b.wall(a, y)
+    v3(c.x + r * a.sin(), y, c.z + r * a.cos())
+}
+
+/// A band of the cavity wall. Occlusion is how far a point sits below its neighbourhood.
+pub fn Body.wall_mesh(b: Body, y0: f32, step: f32, rows: u64, sides: u64) -> Mesh {
+    let m = Mesh { verts: Vec.with_capacity<f32>((rows + 1) * (sides + 1) * VERT), index: [] }
+    // Heights with a one-ring border so normals match across bands.
+    let w = sides + 3
+    let pts: Vec<V3> = Vec.with_capacity<V3>(w * (rows + 3))
+    let rad: Vec<f32> = Vec.with_capacity<f32>(w * (rows + 3))
+    for j in 0..rows + 3 {
+        let y = y0 + (j.to_f32() - 1.0) * step
+        let c = b.axis(y)
+        for i in 0..w {
+            let a = (i.to_f32() - 1.0) / sides.to_f32() * TAU
+            let r = b.wall(a, y)
+            rad.push(r)
+            pts.push(v3(c.x + r * a.sin(), y, c.z + r * a.cos()))
+        }
+    }
+    for j in 1..rows + 2 {
+        for i in 1..sides + 2 {
+            let k = i + j * w
+            let du = pts[k + 1].sub(pts[k - 1])
+            let dv = pts[k + w].sub(pts[k - w])
+            let n = du.cross(dv).norm()
+            let c = b.axis(pts[k].y)
+            if n.x * (c.x - pts[k].x) + n.z * (c.z - pts[k].z) < 0.0 { n = n.mul(-1.0) }
+            let lap = (rad[k + 1] + rad[k - 1] + rad[k + w] + rad[k - w]) * 0.25 - rad[k]
+            let deep = rad[k] - blend_zone(pts[k].y, false)
+            m.vert(pts[k], n, sat(0.86 - deep * 0.20 + lap * 1.1), clampf(lap * 5.0, -1.0, 1.0))
+        }
+    }
+    let s = sides + 1
+    for j in 0..rows {
+        for i in 0..sides {
+            let a = (i + j * s).to_u32()
+            let q = a + 1
+            let c = ((j + 1) * s + i).to_u32()
+            m.index.push(a); m.index.push(q); m.index.push(c)
+            m.index.push(q); m.index.push(c + 1); m.index.push(c)
+        }
+    }
+    m
+}
+
+/// Vessel radius: arteries are narrower and stiffer than veins, and both branch down to the foot.
+pub fn vessel_radius(k: u32, y: f32) -> f32 {
+    let main: f32 = if k % 2 == 0 { 0.62 } else { 0.80 }
+    main * (0.62 + 0.38 * smooth(20.0, 330.0, y)) * (1.0 - 0.25 * smooth(440.0, 540.0, y))
+}
+
+/// Tube along a vessel. The curvature slot carries the unwrapped angle for the flow shader.
+pub fn Body.vessel_mesh(b: Body, k: u32, step: f32, sides: u64) -> Mesh {
+    let m = Mesh { verts: [], index: [] }
+    let y: f32 = -12.0
+    let rows: u64 = 0
+    while y < HEIGHT + 6.0 {
+        let c = b.vessel(k, y)
+        let t = b.vessel(k, y + 0.4).sub(b.vessel(k, y - 0.4)).norm()
+        let x = t.cross(v3(0.31, 0.12, 0.94)).norm()
+        let z = x.cross(t)
+        let r = vessel_radius(k, y)
+        for i in 0..sides + 1 {
+            let f = i.to_f32() / sides.to_f32()
+            let a = f * TAU
+            let n = x.mul(a.cos()).mad(z, a.sin())
+            m.vert(c.mad(n, r), n, 1.0, f)
+        }
+        rows += 1
+        y += step
+    }
+    let s = sides + 1
+    for j in 0..rows - 1 {
+        for i in 0..sides {
+            let a = (i + j * s).to_u32()
+            let c = ((j + 1) * s + i).to_u32()
+            m.index.push(a); m.index.push(c); m.index.push(a + 1)
+            m.index.push(a + 1); m.index.push(c); m.index.push(c + 1)
+        }
+    }
+    m
+}

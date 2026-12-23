@@ -1,0 +1,145 @@
+/// Vectors, easing, hashing and noise shared by every system.
+namespace ob
+
+pub const PI: f32 = 3.14159265
+pub const TAU: f32 = 6.2831853
+
+@derive(Copy)
+pub struct V3 { x: f32, y: f32, z: f32 }
+
+@inline
+pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x: x, y: y, z: z } }
+@inline
+pub fn V3.add(a: V3, b: V3) -> V3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+@inline
+pub fn V3.sub(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+@inline
+pub fn V3.mul(a: V3, s: f32) -> V3 { v3(a.x * s, a.y * s, a.z * s) }
+/// `a + b * s`
+@inline
+pub fn V3.mad(a: V3, b: V3, s: f32) -> V3 { v3(a.x + b.x * s, a.y + b.y * s, a.z + b.z * s) }
+@inline
+pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+@inline
+pub fn V3.len(a: V3) -> f32 { a.dot(a).sqrt() }
+@inline
+pub fn V3.norm(a: V3) -> V3 {
+    let l = a.len()
+    if l > 0.000001 { a.mul(1.0 / l) } else { v3(0.0, 1.0, 0.0) }
+}
+@inline
+pub fn V3.lerp(a: V3, b: V3, t: f32) -> V3 { a.mad(b.sub(a), t) }
+/// Horizontal length.
+@inline
+pub fn V3.flat(a: V3) -> f32 { (a.x * a.x + a.z * a.z).sqrt() }
+
+@inline
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+@inline
+pub fn sat(x: f32) -> f32 { x.max(0.0).min(1.0) }
+@inline
+pub fn clampf(x: f32, lo: f32, hi: f32) -> f32 { x.max(lo).min(hi) }
+@inline
+pub fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+/// Frame-rate independent exponential approach factor.
+@inline
+pub fn approach(rate: f32, dt: f32) -> f32 { 1.0 - (0.0 - rate * dt).exp() }
+/// Wrap an angle to `[-PI, PI]`.
+pub fn wrap_pi(a: f32) -> f32 { a - TAU * ((a + PI) / TAU).floor() }
+/// Fractional part, always in `[0, 1)`.
+@inline
+pub fn frac(x: f32) -> f32 { x - x.floor() }
+
+@inline
+@overflow(wrap)
+pub fn hash(x: u32) -> u32 {
+    let s: u32 = x * 747796405 + 2891336453
+    let w: u32 = ((s >> ((s >> 28) + 4)) ^ s) * 277803737
+    (w >> 22) ^ w
+}
+@inline
+@overflow(wrap)
+pub fn hash3(x: i32, y: i32, z: i32, seed: u32) -> u32 {
+    hash(x.to_u32() * 73856093 ^ y.to_u32() * 19349663 ^ z.to_u32() * 83492791 ^ seed)
+}
+@inline
+pub fn unit(h: u32) -> f32 { (h >> 8).to_f32() * 0.000000059604645 }
+
+/// Small deterministic stream used by the generators.
+pub struct Rng { s: u32 }
+
+@overflow(wrap)
+pub fn Rng.of(seed: u32, stream: u32) -> Rng { Rng { s: hash(seed ^ hash(stream * 2654435769)) } }
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u32 {
+    r.s = r.s * 1664525 + 1013904223
+    hash(r.s)
+}
+pub fn Rng.f(mut r: Rng) -> f32 { unit(r.next()) }
+pub fn Rng.range(mut r: Rng, a: f32, b: f32) -> f32 { a + (b - a) * r.f() }
+pub fn Rng.sign(mut r: Rng) -> f32 { if r.next() & 65536 == 0 { 1.0 } else { -1.0 } }
+pub fn Rng.pick(mut r: Rng, n: u32) -> u32 { r.next() % n }
+
+@inline
+fn quint(t: f32) -> f32 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+
+/// Value noise in `[-1, 1]`.
+pub fn vnoise(p: V3, seed: u32) -> f32 {
+    let fx = p.x.floor()
+    let fy = p.y.floor()
+    let fz = p.z.floor()
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let iz = fz.to_i32()
+    let ux = quint(p.x - fx)
+    let uy = quint(p.y - fy)
+    let uz = quint(p.z - fz)
+    let a = mix(unit(hash3(ix, iy, iz, seed)), unit(hash3(ix + 1, iy, iz, seed)), ux)
+    let b = mix(unit(hash3(ix, iy + 1, iz, seed)), unit(hash3(ix + 1, iy + 1, iz, seed)), ux)
+    let c = mix(unit(hash3(ix, iy, iz + 1, seed)), unit(hash3(ix + 1, iy, iz + 1, seed)), ux)
+    let d = mix(unit(hash3(ix, iy + 1, iz + 1, seed)), unit(hash3(ix + 1, iy + 1, iz + 1, seed)), ux)
+    mix(mix(a, b, uy), mix(c, d, uy), uz) * 2.0 - 1.0
+}
+
+pub fn fbm(p: V3, octaves: u32, seed: u32) -> f32 {
+    let q = p
+    let amp: f32 = 0.5
+    let sum: f32 = 0.0
+    for i in 0..octaves {
+        sum += vnoise(q, seed ^ (i * 977)) * amp
+        q = v3(q.x * 2.03 + 7.1, q.y * 2.01 - 3.7, q.z * 1.99 + 1.3)
+        amp *= 0.5
+    }
+    sum
+}
+
+/// Orientation: the three world-space axes of a local frame.
+@derive(Copy)
+pub struct Basis { x: V3, y: V3, z: V3 }
+
+/// Yaw about +Y, then pitch about local X, then roll about local Z.
+pub fn Basis.euler(yaw: f32, pitch: f32, roll: f32) -> Basis {
+    let sy = yaw.sin()
+    let cy = yaw.cos()
+    let sp = pitch.sin()
+    let cp = pitch.cos()
+    let sr = roll.sin()
+    let cr = roll.cos()
+    // columns of Ry * Rx * Rz
+    Basis {
+        x: v3(cy * cr + sy * sp * sr, cp * sr, cy * sp * sr - sy * cr)
+        y: v3(sy * sp * cr - cy * sr, cp * cr, sy * sr + cy * sp * cr)
+        z: v3(sy * cp, 0.0 - sp, cy * cp)
+    }
+}
+@inline
+pub fn Basis.to_world(b: Basis, p: V3) -> V3 { b.x.mul(p.x).mad(b.y, p.y).mad(b.z, p.z) }
+@inline
+pub fn Basis.to_local(b: Basis, p: V3) -> V3 { v3(b.x.dot(p), b.y.dot(p), b.z.dot(p)) }
