@@ -9,14 +9,14 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env: { BLOOD_VERSION: 0.0.19, BLOOD_CC: /usr/bin/clang-18, BLOOD_WASM_LD: /usr/bin/wasm-ld-18 }
+    env: { BLOOD_VERSION: 0.0.19, BLOOD_CC: /usr/bin/clang-19, BLOOD_WASM_LD: /usr/bin/wasm-ld-19 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - name: Install Blood
         run: |
-          sudo apt-get update -q && sudo apt-get install -yq clang-18 lld-18
+          sudo apt-get update -q && sudo apt-get install -yq clang-19 lld-19
           curl -fsSLO "https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION/tools/install/install.sh"
           sh install.sh --version "$BLOOD_VERSION" && rm install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
