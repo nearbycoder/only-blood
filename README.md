@@ -54,7 +54,7 @@ Then open <http://localhost:8000>. You need WebGL 2 with float render targets, w
 
 ## Change the Blood code
 
-You need [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang 16 or newer, and `wasm-ld`. If the last two are not on your `PATH`, set `BLOOD_CC` and `BLOOD_WASM_LD`. Blood is pre-release, so other versions may not compile this code.
+You need [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang 19 or newer, and `wasm-ld`. If the last two are not on your `PATH`, set `BLOOD_CC` and `BLOOD_WASM_LD`. Blood is pre-release, so other versions may not compile this code.
 
 ```sh
 tools/build.sh                      # core/*.blood -> web/wasm/only_blood.wasm
