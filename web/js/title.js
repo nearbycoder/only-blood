@@ -8,13 +8,13 @@ float hash(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fr
 float n1(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y); }
 `;
 const simFS = H + `uniform vec4 uPtr; uniform float uPr,uBase;
-float inside(vec2 u){ return smoothstep(.35,.65,texture(uMask,u).r); }
+float inside(vec2 u){ vec2 d=uPx*.8; return smoothstep(.2,.8,.2*(texture(uMask,u).r+texture(uMask,u+d).r+texture(uMask,u-d).r+texture(uMask,u+vec2(d.x,-d.y)).r+texture(uMask,u-vec2(d.x,-d.y)).r)); }
 // How easily the surface lets go at this column: most of an edge holds, a few places give way.
 float flux(float h,vec2 u,float m){ float lip=mix(.10+.16*n1(vec2(u.x*170.,u.y*30.)),.03,m); float k=max(h-lip,0.); return min((.55+.9*n1(vec2(u.x*90.,3.)))*k*k*k*2.6/uPx.y*.55,.40*k/uDt); }
 void main(){ vec2 X=vec2(uPx.x,0),Y=vec2(0,uPx.y); vec2 p=uv; vec2 d=(uv-uPtr.xy)*vec2(uPx.y/uPx.x,1.); float w=exp(-dot(d,d)/(uPr*uPr)); p-=uPtr.zw*w*.55;
  vec2 s=texture(uH,p).rg; float h=s.r, m=inside(uv), mu=inside(uv+Y); float up=texture(uH,p+Y).r,l=texture(uH,p-X).r,r=texture(uH,p+X).r,dn=texture(uH,p-Y).r;
  float gate=smoothstep(.60,.74,n1(vec2(uv.x*uPx.y/uPx.x*62.,7.))*.75+.25*n1(vec2(uv.x*uPx.y/uPx.x*150.,1.)))*mix(.0,1.,smoothstep(.10,.03,abs(uv.y-uBase)));
- float fin=flux(up,uv+Y,mu)*(mu>.5&&m<.5?gate:1.), fout=flux(h,uv,m); float md=inside(uv-Y); if(m>.5&&md<.5) fout*=gate;
+ float md=inside(uv-Y); float fin=flux(up,uv+Y,mu)*mix(1.,gate,clamp((mu-m)*1.6,0.,1.)), fout=flux(h,uv,m)*mix(1.,gate,clamp((m-md)*1.6,0.,1.));
  h+=(fin-fout)*uDt; float ml=inside(uv-X),mr=inside(uv+X); h+=((l-h)*(1.-abs(ml-m))+(r-h)*(1.-abs(mr-m))+.35*(up-h)*(1.-abs(mu-m))+.35*(dn-h)*(1.-abs(md-m)))*mix(.035,.16,m);
  // Letters are fed from inside, in time with a pulse.
  vec4 mk=texture(uMask,uv); float reveal=smoothstep(0.,.12,uFill*1.5-(1.-uv.y)-.25*n1(vec2(uv.x*60.,2.))); float beat=exp(-fract(uT*1.15)*5.); float want=m*(.24+.80*smoothstep(.45,1.,mk.g)+.05*beat)*reveal; h+=max(want-h,0.)*min(uDt*5.,1.)*m;
