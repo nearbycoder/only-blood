@@ -15,7 +15,9 @@ export async function boot(opt = {}) {
   try {
     const game = new Game(document.getElementById('stage'), set);
     await game.load(load.set);
-    const seed = parseSeed(new URLSearchParams(location.search).get('body')) ?? randomSeed();
+    // A bare + in a query string reads back as a space: ?body=A+4F2A means A+, not A.
+    const asked = new URLSearchParams(location.search).get('body')?.replace(/^(AB|A|B|O) /i, '$1+');
+    const seed = parseSeed(asked) ?? randomSeed();
     const ui = new UI(game, document.body, { seed, ...opt });
     ui.opt.onSettings = () => { game.audio.setVolume(set.volume); game.fx.calm = set.calm; };
     return { game, ui, load, set, seed };

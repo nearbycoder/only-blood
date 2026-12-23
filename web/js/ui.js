@@ -24,6 +24,7 @@ export function figurePath() {
 const h = (html) => { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; };
 const KEYS = { keys: [['W A S D', 'move'], ['Space', 'jump, and again in the air'], ['Shift', 'sprint'], ['Mouse', 'look']], pad: [['Left stick', 'move'], ['A', 'jump, and again in the air'], ['X', 'sprint'], ['Right stick', 'look']], touch: [['Left thumb', 'move'], ['Right thumb', 'look'], ['Button', 'jump, and again in the air']] };
 
+const lost = (m) => { const v = cm(Math.max(0, m)).toFixed(1); return v === '0.0' ? v : `−${v}`; };
 export class UI {
   constructor(game, root, opt = {}) {
     this.g = game; this.opt = opt; this.set = game.set; const path = figurePath();
@@ -78,7 +79,7 @@ export class UI {
   event(ev, s) {
     if (this.g.mode !== 'play') return;
     if (ev & EV.plunge) { this.from0 = s.fellFrom || s.y; this.n.fell.classList.add('on'); this.n.fell.children[1].textContent = ''; }
-    if (ev & EV.splash) { this.set.falls++; save(this.set); this.n.fell.children[0].textContent = `−${cm(this.from0 ?? s.fellFrom).toFixed(1)}`; this.n.fell.children[1].textContent = 'cm, back to the heel'; }
+    if (ev & EV.splash) { this.set.falls++; save(this.set); this.n.fell.children[0].textContent = lost(this.from0 ?? s.fellFrom); this.n.fell.children[1].textContent = 'cm, back to the heel'; }
     if (ev & EV.rise) { setTimeout(() => this.n.fell.classList.remove('on'), 900); this.zone = -1; }
   }
   frame(s, dt) {
@@ -87,7 +88,7 @@ export class UI {
     const Y = (y) => (180 - cm(y)).toFixed(2), t = this.g.r.time;
     this.n.you.setAttribute('transform', `translate(0 ${Y(s.y)})`); this.n.best.setAttribute('y1', Y(s.best)); this.n.best.setAttribute('y2', Y(s.best));
     const w = 180 - cm(Math.max(0, s.tide)) + .4; let d = `M-40 200L-40 ${w}`; for (let i = 0; i <= 8; i++) d += `L${-40 + i * 10} ${(w + .8 * Math.sin(i * 1.3 + t * 3)).toFixed(2)}`; this.n.tide.setAttribute('d', d + 'L40 200Z');
-    if (s.mode === 2) this.put2(`−${cm(Math.max(0, (this.from0 ?? s.fellFrom) - s.y)).toFixed(1)}`);
+    if (s.mode === 2) this.put2(lost((this.from0 ?? s.fellFrom) - s.y));
     if (s.zone !== this.zone && s.mode < 2) { this.zone = s.zone; this.say(...ZONES[s.zone]); }
     if (s.best > this.set.best && !this.set.practice) { this.set.best = s.best; this.sv = (this.sv ?? 0) + dt; if (this.sv > 3) { this.sv = 0; save(this.set); } }
     this.#ecg(s, dt);
