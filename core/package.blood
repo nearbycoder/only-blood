@@ -2,6 +2,7 @@
 /// `wasm32-unknown-unknown` module. No capabilities, no host imports, no `unsafe`.
 Package {
     name: "only-blood"
+    toolchain: "0.0.28"
     src: "."
     entry: "ob.version"
     deps: []
